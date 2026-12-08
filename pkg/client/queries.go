@@ -371,6 +371,7 @@ func (c *ChainClient) GetMiningLicenses(ctx context.Context, minerAddr string, s
 	eligible, err := queryWithEndpointRotation(ctx, c, func() ([]bool, error) {
 		c.endpointMu.RLock()
 		queryClient := c.queryClient
+		licenseClient := c.licenseClient
 		c.endpointMu.RUnlock()
 		eligible := make([]bool, len(candidates))
 		errs := make([]error, len(candidates))
@@ -387,6 +388,19 @@ func (c *ChainClient) GetMiningLicenses(ctx context.Context, minerAddr string, s
 					return
 				}
 				defer func() { <-sem }()
+				// Revoked licenses remain owned and would invalidate the whole submission batch.
+				licenseResp, err := licenseClient.License(ctx, &licensetypes.QueryLicenseRequest{Id: id})
+				if err != nil {
+					errs[i] = err
+					return
+				}
+				if licenseResp == nil || licenseResp.License == nil {
+					errs[i] = fmt.Errorf("empty license response")
+					return
+				}
+				if licenseResp.License.Status != licensetypes.LICENSE_STATUS_ACTIVE {
+					return
+				}
 				resp, err := queryClient.LicenseDelegation(ctx, &minertypes.QueryLicenseDelegationRequest{LicenseId: id})
 				if err == nil && resp == nil {
 					err = fmt.Errorf("empty license delegation response")
@@ -398,7 +412,7 @@ func (c *ChainClient) GetMiningLicenses(ctx context.Context, minerAddr string, s
 		wg.Wait()
 		for i, err := range errs {
 			if err != nil {
-				return nil, fmt.Errorf("failed to query delegation for license %d: %w", candidates[i], err)
+				return nil, fmt.Errorf("failed to query mining eligibility for license %d: %w", candidates[i], err)
 			}
 		}
 		return eligible, nil

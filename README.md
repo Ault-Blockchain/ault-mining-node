@@ -21,7 +21,7 @@ cd miner
 make build
 ```
 
-Choose one mining mode. The default mines only licenses delegated to the configured wallet; see [Operator Mode](#operator-mode-mining-pool). For self-mining, configure the license owner's key and run with `--self-mining` to mine only its owned licenses that are not delegated away. The modes do not combine owned and delegated licenses. Delegation changes take effect at an epoch boundary.
+Choose one mining mode. The default mines only licenses delegated to the configured wallet; see [Operator Mode](#operator-mode-mining-pool). For self-mining, configure the license owner's key and run with `--self-mining` to mine only its active owned licenses that are not delegated away. The modes do not combine owned and delegated licenses. Delegation changes take effect at an epoch boundary.
 
 ### 2. Generate VRF Key
 
