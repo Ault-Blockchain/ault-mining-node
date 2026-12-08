@@ -254,11 +254,12 @@ func getVRFPubKeyHex(vrfKeyHex string) string {
 func mineCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "mine",
-		Short:   "Start mining with auto-detected delegated licenses",
-		Long:    `Start the mining client with a separate operator wallet. Automatically detects licenses delegated to the operator and mines using its VRF key.`,
+		Short:   "Start mining delegated licenses or self-mine owned licenses",
+		Long:    `Start the mining client with an operator wallet to mine delegated licenses. Use --self-mining with a license owner wallet to mine only owned licenses that are not delegated away.`,
 		PreRunE: loadConfig,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			continuous, _ := cmd.Flags().GetBool("continuous")
+			selfMining, _ := cmd.Flags().GetBool("self-mining")
 			cfg := config.Get()
 
 			var chainClient *client.ChainClient
@@ -368,16 +369,19 @@ func mineCmd() *cobra.Command {
 				}
 			}()
 
-			// AUTO MODE: Wait for delegation, register VRF, then mine
+			// AUTO MODE: Wait for licenses, register VRF, then mine
 			if cfg.AutoMode {
 				// Get VRF public key for registration checks.
 				vrfPubKeyHex := getVRFPubKeyHex(vrfKeyHex)
 
-				log.Println("Waiting for license delegation...")
-				log.Printf("Delegate licenses to: %s", ownerAddr.String())
+				if selfMining {
+					log.Printf("Waiting for undelegated licenses owned by: %s", ownerAddr.String())
+				} else {
+					log.Printf("Waiting for licenses delegated to: %s", ownerAddr.String())
+				}
 				log.Printf("VRF public key: %s", vrfPubKeyHex)
 
-				// Background loop: wait for delegation -> register VRF -> mine
+				// Background loop: wait for licenses -> register VRF -> mine
 				vrfRegistered := false
 				for {
 					select {
@@ -386,8 +390,7 @@ func mineCmd() *cobra.Command {
 					default:
 					}
 
-					// Check for delegated licenses
-					licenses, err := chainClient.GetDelegatedLicenses(ctx, ownerAddr.String())
+					licenses, err := chainClient.GetMiningLicenses(ctx, ownerAddr.String(), selfMining)
 					if err != nil {
 						log.Printf("Error checking licenses: %v", err)
 						time.Sleep(30 * time.Second)
@@ -399,7 +402,7 @@ func mineCmd() *cobra.Command {
 						continue
 					}
 
-					log.Printf("Found %d delegated license(s)!", len(licenses))
+					log.Printf("Found %d mining license(s)!", len(licenses))
 					if err := chainClient.EnsureAccountOpened(ctx); err != nil {
 						log.Printf("Operator account is not ready (will retry): %v", err)
 						time.Sleep(30 * time.Second)
@@ -448,7 +451,7 @@ func mineCmd() *cobra.Command {
 
 					// VRF registered + licenses exist = ready to mine
 					log.Println("Initializing miner...")
-					manager, err := mining.NewMinerManager(chainClient)
+					manager, err := mining.NewMinerManager(chainClient, selfMining)
 					if err != nil {
 						log.Printf("Failed to create miner manager: %v (will retry)", err)
 						time.Sleep(30 * time.Second)
@@ -475,7 +478,7 @@ func mineCmd() *cobra.Command {
 				return err
 			}
 			log.Println("Initializing Ault Miner...")
-			manager, err := mining.NewMinerManager(chainClient)
+			manager, err := mining.NewMinerManager(chainClient, selfMining)
 			if err != nil {
 				return fmt.Errorf("failed to create miner manager: %w", err)
 			}
@@ -506,6 +509,7 @@ func mineCmd() *cobra.Command {
 	}
 
 	cmd.Flags().Bool("continuous", true, "mine continuously")
+	cmd.Flags().Bool("self-mining", false, "mine only owned licenses that are not delegated away")
 	cmd.Flags().Bool("yes", false, "skip confirmation prompts")
 
 	return cmd

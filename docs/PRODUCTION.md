@@ -2,8 +2,8 @@
 
 ## Prerequisites
 
-- **AULT Account**: Operator account opened for fee-free miner txs
-- **Mining License(s)**: Licenses delegated from the owner wallet to a separate operator wallet
+- **AULT Account**: License owner or operator account opened for fee-free miner txs
+- **Mining License(s)**: Owned licenses that are not delegated away, or licenses delegated to your wallet
 - **Access to Ault Node**: gRPC and RPC endpoints
 
 ## Installation
@@ -61,13 +61,13 @@ MINER_API_PORT=8080
 MINER_BATCH_SIZE=500        # max submissions per batch (capped at 500; <=0 = fallback 500)
 ```
 
-### 3. Open the Operator Account
+### 3. Open the Mining Account
 
-Open the separate operator account using a funded wallet before registering its VRF key. Funding alone does not set the open flag. Follow [Open the Operator Account](../README.md#4-open-the-operator-account) to query the network fee, send `accountx open-account`, and verify confirmation. The miner only checks this state and prints instructions; it does not pay the opening fee automatically.
+Check that the configured license owner or operator account is opened before registering its VRF key. If needed, open it using a funded wallet; funding alone does not set the open flag. Follow [Open the Mining Account](../README.md#4-open-the-mining-account) to query the network fee, send `accountx open-account`, and verify confirmation. The miner only checks this state and prints instructions; it does not pay the opening fee automatically.
 
 ### 4. Register VRF Key
 
-Submit VRF public key to chain. Required before mining - chain verifies proofs against this key. Delegate licenses to the separate operator wallet before registering its VRF key. Self-mining with the license owner key is not supported.
+Submit the VRF public key to the chain for the wallet configured in `MINER_OPERATOR_KEY`. Before registering, that wallet must own a license or have licenses delegated to it. For self-mining, use the license owner's key and leave the licenses undelegated. For operator mining, delegate licenses to the separate operator wallet.
 
 ```bash
 aultmined set-key
@@ -75,11 +75,19 @@ aultmined set-key
 
 ### 5. Start Mining
 
-Begin continuous mining. Auto-detects licenses delegated to the operator.
+Begin continuous mining in one mode. The default mines only licenses delegated to the configured wallet:
 
 ```bash
 aultmined mine --yes
 ```
+
+For self-mining, use the license owner's key and select `--self-mining`:
+
+```bash
+aultmined mine --self-mining --yes
+```
+
+Self-mining uses only owned licenses that are not delegated away. Each mode refreshes its license list every epoch.
 
 ## Systemd Service Example
 
@@ -100,6 +108,8 @@ RestartSec=10
 [Install]
 WantedBy=multi-user.target
 ```
+
+For a self-mining service, add `--self-mining` to `ExecStart`.
 
 ```bash
 sudo systemctl daemon-reload

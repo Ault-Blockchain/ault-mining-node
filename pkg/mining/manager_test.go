@@ -60,10 +60,6 @@ func (f *fakeChainClient) GetLicenseMinerInfo(ctx context.Context, licenseID uin
 	return nil, nil
 }
 
-func (f *fakeChainClient) GetOwnedLicenses(ctx context.Context, owner string) ([]uint64, error) {
-	return f.ownedLicenses, nil
-}
-
 func (f *fakeChainClient) GetDelegatedLicenses(ctx context.Context, operator string) ([]uint64, error) {
 	if f.delegatedErr != nil {
 		return nil, f.delegatedErr
@@ -72,6 +68,13 @@ func (f *fakeChainClient) GetDelegatedLicenses(ctx context.Context, operator str
 		return f.delegatedLicenses, nil
 	}
 	return []uint64{1}, nil
+}
+
+func (f *fakeChainClient) GetMiningLicenses(ctx context.Context, miner string, selfMining bool) ([]uint64, error) {
+	if selfMining {
+		return f.ownedLicenses, nil
+	}
+	return f.GetDelegatedLicenses(ctx, miner)
 }
 
 func (f *fakeChainClient) MonitorEpochs(ctx context.Context, epochChan chan<- *minertypes.QueryEpochResponse) error {
@@ -107,32 +110,36 @@ func (f *fakeChainClient) GetChainID() string {
 
 func (f *fakeChainClient) Close() {}
 
-func TestNewMinerManagerDelegatedLicenses(t *testing.T) {
+func TestNewMinerManagerMiningLicenses(t *testing.T) {
 	priv, err := ecvrf.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	t.Setenv(config.EnvVRFKey, hex.EncodeToString(priv.Bytes()))
 	for _, tc := range []struct {
 		name             string
+		selfMining       bool
 		owned, delegated []uint64
+		want             []uint64
 		queryErr         error
 		wantErr          string
 	}{
-		{name: "delegated", delegated: []uint64{2}},
-		{name: "owned and delegated", owned: []uint64{1}, delegated: []uint64{2}},
-		{name: "owned only", owned: []uint64{1}, delegated: []uint64{}, wantErr: "self-mining is not supported"},
+		{name: "delegated", delegated: []uint64{2}, want: []uint64{2}},
+		{name: "self mining excludes delegated", selfMining: true, owned: []uint64{1}, delegated: []uint64{2}, want: []uint64{1}},
+		{name: "operator mining excludes owned", owned: []uint64{1}, delegated: []uint64{2}, want: []uint64{2}},
+		{name: "owned only", selfMining: true, owned: []uint64{1}, delegated: []uint64{}, want: []uint64{1}},
+		{name: "awaiting ownership", selfMining: true},
 		{name: "awaiting delegation", delegated: []uint64{}},
 		{name: "query failure", queryErr: errors.New("rpc unavailable"), wantErr: "rpc unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeChainClient{ownedLicenses: tc.owned, delegatedLicenses: tc.delegated, delegatedErr: tc.queryErr}
-			manager, err := NewMinerManager(f)
+			manager, err := NewMinerManager(f, tc.selfMining)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return
 			}
 			require.NoError(t, err)
-			assert.ElementsMatch(t, tc.delegated, manager.GetLicenses())
-			assert.Len(t, manager.stats.LicenseStats, len(tc.delegated))
+			assert.ElementsMatch(t, tc.want, manager.GetLicenses())
+			assert.Len(t, manager.stats.LicenseStats, len(tc.want))
 		})
 	}
 }
@@ -273,6 +280,49 @@ func TestProcessEpochSplitsBatchesAtChainLimit(t *testing.T) {
 		}
 	}
 	assert.Len(t, seen, 501)
+}
+
+func TestProcessEpochRefreshesMiningLicenses(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		selfMining bool
+		owned      [][]uint64
+		delegated  []uint64
+		want       [][]uint64
+	}{
+		{name: "self mining after ownership changes", selfMining: true, owned: [][]uint64{{7}, {8}}, delegated: []uint64{}, want: [][]uint64{{7}, {8}}},
+		{name: "self mining excludes delegated", selfMining: true, owned: [][]uint64{{7}}, delegated: []uint64{8}, want: [][]uint64{{7}}},
+		{name: "operator mining excludes owned", owned: [][]uint64{{7}}, delegated: []uint64{8}, want: [][]uint64{{8}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			priv, err := ecvrf.GenerateKey(bytes.NewReader(make([]byte, 32)))
+			require.NoError(t, err)
+			chainClient := &fakeChainClient{delegatedLicenses: tc.delegated}
+			manager := &MinerManager{
+				ownerAddr:   sdk.AccAddress([]byte("owner_addr____________")),
+				vrfPrivKey:  priv.Bytes(),
+				chainClient: chainClient,
+				selfMining:  tc.selfMining,
+				stats:       &MiningStats{LicenseStats: make(map[uint64]*LicenseStats)},
+			}
+			for i, owned := range tc.owned {
+				chainClient.ownedLicenses = owned
+				chainClient.currentEpoch = &minertypes.QueryEpochResponse{
+					Epoch: uint64(100 + i), Seed: make([]byte, 32), Threshold: bytes.Repeat([]byte{0xff}, 32),
+				}
+				manager.processEpoch(context.Background(), chainClient.currentEpoch)
+			}
+			require.Len(t, chainClient.submissions, len(tc.want))
+			for i, batch := range chainClient.submissions {
+				var licenseIDs []uint64
+				for _, submission := range batch {
+					licenseIDs = append(licenseIDs, submission.LicenseId)
+					require.Equal(t, uint64(100+i), submission.Epoch)
+				}
+				require.ElementsMatch(t, tc.want[i], licenseIDs)
+			}
+		})
+	}
 }
 
 func TestProcessEpochFallsBackToQueuedEpochWhenCurrentEpochQueryFails(t *testing.T) {

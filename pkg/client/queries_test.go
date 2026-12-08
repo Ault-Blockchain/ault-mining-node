@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -10,8 +11,102 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
+	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
+
+type ownedLicensesQueryStub struct {
+	licensetypes.QueryClient
+	owned []uint64
+	err   error
+}
+
+func (q ownedLicensesQueryStub) BalanceOf(_ context.Context, req *licensetypes.QueryBalanceRequest, _ ...grpc.CallOption) (*licensetypes.QueryBalanceResponse, error) {
+	if req.Owner != "miner" {
+		return nil, errors.New("unexpected owner")
+	}
+	return &licensetypes.QueryBalanceResponse{Balance: uint64(len(q.owned))}, q.err
+}
+
+func (q ownedLicensesQueryStub) TokenOfOwnerByIndex(_ context.Context, req *licensetypes.QueryTokenByOwnerIndexRequest, _ ...grpc.CallOption) (*licensetypes.QueryTokenByOwnerIndexResponse, error) {
+	if req.Owner != "miner" || req.Index >= uint64(len(q.owned)) {
+		return nil, errors.New("unexpected owner or index")
+	}
+	return &licensetypes.QueryTokenByOwnerIndexResponse{Id: q.owned[req.Index]}, nil
+}
+
+type miningLicensesQueryStub struct {
+	minertypes.QueryClient
+	delegated       []uint64
+	delegatedErr    error
+	delegations     map[uint64]*minertypes.QueryLicenseDelegationResponse
+	delegationError error
+}
+
+func (q miningLicensesQueryStub) DelegatedLicenses(_ context.Context, req *minertypes.QueryDelegatedLicensesRequest, _ ...grpc.CallOption) (*minertypes.QueryDelegatedLicensesResponse, error) {
+	if req.Operator != "miner" {
+		return nil, errors.New("unexpected operator")
+	}
+	return &minertypes.QueryDelegatedLicensesResponse{LicenseIds: q.delegated}, q.delegatedErr
+}
+
+func (q miningLicensesQueryStub) LicenseDelegation(_ context.Context, req *minertypes.QueryLicenseDelegationRequest, _ ...grpc.CallOption) (*minertypes.QueryLicenseDelegationResponse, error) {
+	if response, ok := q.delegations[req.LicenseId]; ok {
+		return response, q.delegationError
+	}
+	return &minertypes.QueryLicenseDelegationResponse{}, q.delegationError
+}
+
+func TestGetMiningLicenses(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		selfMining       bool
+		owned, delegated []uint64
+		delegations      map[uint64]*minertypes.QueryLicenseDelegationResponse
+		ownedErr         error
+		delegatedErr     error
+		delegationErr    error
+		want             []uint64
+		wantErr          string
+	}{
+		{name: "self mining", selfMining: true, owned: []uint64{1, 2}, want: []uint64{1, 2}},
+		{name: "operator mining", delegated: []uint64{3}, want: []uint64{3}},
+		{name: "self mining excludes delegated licenses", selfMining: true, owned: []uint64{1, 2}, delegated: []uint64{3}, want: []uint64{1, 2}},
+		{name: "operator mining excludes owned licenses", owned: []uint64{1, 2}, delegated: []uint64{3}, want: []uint64{3}},
+		{name: "duplicate owned IDs", selfMining: true, owned: []uint64{1, 1, 2}, want: []uint64{1, 2}},
+		{name: "owned license delegated away", selfMining: true, owned: []uint64{1, 2}, delegations: map[uint64]*minertypes.QueryLicenseDelegationResponse{
+			2: {IsDelegated: true, Delegation: &minertypes.MiningDelegation{LicenseId: 2, Operator: "other-operator"}},
+		}, want: []uint64{1}},
+		{name: "no owned licenses", selfMining: true},
+		{name: "no delegated licenses"},
+		{name: "operator mining ignores ownership query failure", delegated: []uint64{3}, ownedErr: errors.New("ownership unavailable"), want: []uint64{3}},
+		{name: "self mining ignores delegated query failure", selfMining: true, owned: []uint64{1}, delegatedErr: errors.New("delegations unavailable"), want: []uint64{1}},
+		{name: "owned query failure", selfMining: true, ownedErr: errors.New("ownership unavailable"), wantErr: "ownership unavailable"},
+		{name: "delegated query failure", delegatedErr: errors.New("delegations unavailable"), wantErr: "delegations unavailable"},
+		{name: "delegation query failure", selfMining: true, owned: []uint64{1}, delegationErr: errors.New("license delegation unavailable"), wantErr: "license delegation unavailable"},
+		{name: "empty delegation response", selfMining: true, owned: []uint64{1}, delegations: map[uint64]*minertypes.QueryLicenseDelegationResponse{1: nil}, wantErr: "empty license delegation response"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := &ChainClient{
+					grpcEndpoints: []grpcEndpointConfig{{}},
+					licenseClient: ownedLicensesQueryStub{owned: tc.owned, err: tc.ownedErr},
+					queryClient: miningLicensesQueryStub{
+						delegated: tc.delegated, delegatedErr: tc.delegatedErr,
+						delegations: tc.delegations, delegationError: tc.delegationErr,
+					},
+				}
+				licenses, err := c.GetMiningLicenses(context.Background(), "miner", tc.selfMining)
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				require.ElementsMatch(t, tc.want, licenses)
+			})
+		})
+	}
+}
 
 type fakeEpochQueryClient struct {
 	minertypes.QueryClient

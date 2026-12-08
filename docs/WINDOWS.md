@@ -5,7 +5,7 @@ Run the Ault miner on Windows using pre-built binaries.
 ## Prerequisites
 
 - Windows 10 or 11 (64-bit)
-- Mining licenses delegated from the owner wallet to a separate operator wallet
+- Owned mining licenses that are not delegated away, or licenses delegated to your wallet
 
 ## Quick Start
 
@@ -15,9 +15,11 @@ Download `aultmined-windows-amd64.exe` from [GitHub Releases](https://github.com
 
 If Windows Defender SmartScreen blocks it: click **More info** > **Run anyway**, or right-click the file > Properties > check **Unblock**.
 
-### 2. Set Up an Operator Wallet
+### 2. Choose Your Setup
 
-Use a separate operator wallet. Self-mining with the license owner key is not supported.
+**Self-mining:** Use the license owner's private key, keep the licenses undelegated, and select `--self-mining` when starting the miner. Continue to step 3.
+
+**Operator mining:** Use a separate wallet to mine delegated licenses:
 
 1. Generate a fresh operator wallet:
    ```powershell
@@ -39,7 +41,7 @@ Save the private key.
 Set environment variables in PowerShell:
 
 ```powershell
-# Use the separate operator wallet key
+# Use the license owner key for self-mining or the separate operator wallet key
 $env:MINER_OPERATOR_KEY = "<private-key-hex>"
 $env:MINER_VRF_KEY = "<vrf-private-key-hex>"
 $env:CHAIN_GRPC = "test-grpc.cloud.aultblockchain.xyz:9090"
@@ -47,17 +49,17 @@ $env:CHAIN_RPC = "https://test-rpc.cloud.aultblockchain.xyz"
 $env:CHAIN_ID = "ault_10904-1"
 ```
 
-### 5. Open the Operator Account
+### 5. Open the Mining Account
 
-From a funded wallet, use `aultd` to open the operator address before `set-key`. Query the opening fee and permitted denom on the selected network:
+Before `set-key`, check that the configured license owner or operator account is opened. If it is not opened, use a funded wallet and `aultd` to open it. Query the opening fee and permitted denom on the selected network:
 
 ```powershell
 aultd q accountx params --node $env:CHAIN_RPC
-aultd tx accountx open-account <operator-address> <fee-denom> --from <funded-wallet> --chain-id $env:CHAIN_ID --node $env:CHAIN_RPC --gas auto --gas-adjustment 1.3 --gas-prices 10000000aault
-aultd q accountx is-opened <operator-address> --node $env:CHAIN_RPC
+aultd tx accountx open-account <miner-address> <fee-denom> --from <funded-wallet> --chain-id $env:CHAIN_ID --node $env:CHAIN_RPC --gas auto --gas-adjustment 1.3 --gas-prices 10000000aault
+aultd q accountx is-opened <miner-address> --node $env:CHAIN_RPC
 ```
 
-The payer needs the configured opening fee plus transaction gas. Wait for confirmation. Funding the operator alone does not open it; the miner prints instructions without opening it automatically.
+The payer needs the configured opening fee plus transaction gas. Wait for confirmation. Funding the mining wallet alone does not open it; the miner prints instructions without opening it automatically.
 
 ### 6. Register VRF Key
 
@@ -71,4 +73,10 @@ The payer needs the configured opening fee plus transaction gas. Wait for confir
 .\aultmined-windows-amd64.exe mine --yes
 ```
 
-The miner auto-detects licenses delegated to the operator. Logs print to the console.
+For self-mining with the license owner's key:
+
+```powershell
+.\aultmined-windows-amd64.exe mine --self-mining --yes
+```
+
+The default mines only delegated licenses. Self-mining uses only owned licenses that are not delegated away. Each mode refreshes its license list every epoch. Logs print to the console.

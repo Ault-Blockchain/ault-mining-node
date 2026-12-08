@@ -188,7 +188,7 @@ aultd q miner delegated-licenses <operator-address> \
 
 ### VRF registration keeps retrying
 
-This is normal. VRF registration only works after a license is delegated. Once you delegate, it should succeed within 30-60 seconds.
+VRF registration requires an owned or delegated license and an opened mining account. In the operator setup above, wait for delegation to take effect and check that the operator account is opened.
 
 ### Health check failing
 
@@ -265,7 +265,7 @@ fly secrets set \
 fly deploy
 ```
 
-In manual mode, open the operator account as described above, then register the VRF key yourself before mining works:
+In manual mode, use a license owner key for self-mining or a separate operator key for delegated mining. The default mines only delegated licenses; for self-mining, pass `--self-mining` to `mine` (including the container command). Check that the configured account is opened as described above, then register its VRF key before mining:
 
 ```bash
 export MINER_OPERATOR_KEY="<key>"

@@ -24,7 +24,7 @@ import (
 )
 
 // NewMinerManager creates a new miner manager for the owner
-func NewMinerManager(chainClient ChainClient) (*MinerManager, error) {
+func NewMinerManager(chainClient ChainClient, selfMining bool) (*MinerManager, error) {
 	// Load VRF key from environment variable
 	vrfPrivKey, vrfPubKey, err := loadVRFKeyFromEnv()
 	if err != nil {
@@ -38,21 +38,19 @@ func NewMinerManager(chainClient ChainClient) (*MinerManager, error) {
 	}
 	log.Printf("Owner address: %s", ownerAddr.String())
 
-	licenses, err := chainClient.GetDelegatedLicenses(context.Background(), ownerAddr.String())
+	mode := "delegated"
+	if selfMining {
+		mode = "self"
+	}
+	log.Printf("Mining mode: %s (use --self-mining to mine owned licenses)", mode)
+	licenses, err := chainClient.GetMiningLicenses(context.Background(), ownerAddr.String(), selfMining)
 	if err != nil {
-		return nil, fmt.Errorf("failed to query delegated licenses: %w", err)
+		return nil, fmt.Errorf("failed to query mining licenses: %w", err)
 	}
 	if len(licenses) == 0 {
-		owned, err := chainClient.GetOwnedLicenses(context.Background(), ownerAddr.String())
-		if err != nil {
-			return nil, fmt.Errorf("failed to query owned licenses: %w", err)
-		}
-		if len(owned) > 0 {
-			return nil, fmt.Errorf("self-mining is not supported: delegate licenses from the owner wallet to a separate operator wallet and configure MINER_OPERATOR_KEY with the operator key")
-		}
-		log.Printf("No delegated licenses found for %s; waiting for delegation", ownerAddr.String())
+		log.Printf("No mining licenses found for %s in %s mode; waiting for licenses", ownerAddr.String(), mode)
 	} else {
-		log.Printf("Auto-detected %d delegated license(s)", len(licenses))
+		log.Printf("Auto-detected %d mining license(s)", len(licenses))
 	}
 
 	// Initialize statistics
@@ -71,6 +69,7 @@ func NewMinerManager(chainClient ChainClient) (*MinerManager, error) {
 		vrfPrivKey:  vrfPrivKey,
 		vrfPubKey:   vrfPubKey,
 		licenses:    licenses,
+		selfMining:  selfMining,
 		chainClient: chainClient,
 		stats:       stats,
 	}
@@ -170,8 +169,7 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 		log.Printf("Mining session started at epoch %d", epochInfo.Epoch)
 	}
 
-	// Query eligible licenses (delegated-licenses returns all minable licenses for this operator)
-	eligibleLicenses, err := m.chainClient.GetDelegatedLicenses(ctx, m.ownerAddr.String())
+	eligibleLicenses, err := m.chainClient.GetMiningLicenses(ctx, m.ownerAddr.String(), m.selfMining)
 	if err != nil {
 		log.Printf("Failed to query eligible licenses: %v", err)
 		return

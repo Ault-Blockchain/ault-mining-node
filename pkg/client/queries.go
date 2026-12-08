@@ -348,6 +348,72 @@ func (c *ChainClient) GetOwnedLicenses(ctx context.Context, ownerAddr string) ([
 	return licenses, nil
 }
 
+// GetMiningLicenses selects owned or delegated licenses for the requested mining mode.
+func (c *ChainClient) GetMiningLicenses(ctx context.Context, minerAddr string, selfMining bool) ([]uint64, error) {
+	if !selfMining {
+		return c.GetDelegatedLicenses(ctx, minerAddr)
+	}
+	owned, err := c.GetOwnedLicenses(ctx, minerAddr)
+	if err != nil {
+		return nil, err
+	}
+
+	licenses := make([]uint64, 0, len(owned))
+	seen := make(map[uint64]bool, len(owned))
+	var candidates []uint64
+	for _, id := range owned {
+		if !seen[id] {
+			candidates = append(candidates, id)
+			seen[id] = true
+		}
+	}
+
+	eligible, err := queryWithEndpointRotation(ctx, c, func() ([]bool, error) {
+		c.endpointMu.RLock()
+		queryClient := c.queryClient
+		c.endpointMu.RUnlock()
+		eligible := make([]bool, len(candidates))
+		errs := make([]error, len(candidates))
+		sem := make(chan struct{}, 10)
+		var wg sync.WaitGroup
+		for i, id := range candidates {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					errs[i] = ctx.Err()
+					return
+				}
+				defer func() { <-sem }()
+				resp, err := queryClient.LicenseDelegation(ctx, &minertypes.QueryLicenseDelegationRequest{LicenseId: id})
+				if err == nil && resp == nil {
+					err = fmt.Errorf("empty license delegation response")
+				}
+				errs[i] = err
+				eligible[i] = err == nil && !resp.IsDelegated
+			}()
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				return nil, fmt.Errorf("failed to query delegation for license %d: %w", candidates[i], err)
+			}
+		}
+		return eligible, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for i, id := range candidates {
+		if eligible[i] {
+			licenses = append(licenses, id)
+		}
+	}
+	return licenses, nil
+}
+
 // GetDelegatedLicenses queries all license IDs delegated to an operator
 func (c *ChainClient) GetDelegatedLicenses(ctx context.Context, operatorAddr string) ([]uint64, error) {
 	var allLicenses []uint64
