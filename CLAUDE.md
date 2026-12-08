@@ -69,6 +69,7 @@ Required:
 Optional:
 
 - `CHAIN_GRPC` - default: localhost:9090
+- `CHAIN_GRPC_TLS` - default: false (true = TLS for every gRPC endpoint, plaintext schemes rejected, no fallback)
 - `CHAIN_RPC` - default: tcp://localhost:26657
 - `CHAIN_ID` - default: ault_20904-1
 - `MINER_BATCH_SIZE` - default: 1000 (max submissions per batch, 0 = fallback 1000)

@@ -76,6 +76,25 @@ func (c *ChainClient) getFeeFreeGasLimits(ctx context.Context) (map[string]feeFr
 	return limits, nil
 }
 
+// epochSeedLen is the length of the BLAKE3 epoch seed produced by x/miner.
+const epochSeedLen = 32
+
+// queryEpoch queries the current epoch and rejects malformed responses from
+// the (untrusted) gRPC endpoint.
+func queryEpoch(ctx context.Context, queryClient minertypes.QueryClient) (*minertypes.QueryEpochResponse, error) {
+	resp, err := queryClient.Epoch(ctx, &minertypes.QueryEpochRequest{})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, fmt.Errorf("empty epoch response")
+	}
+	if len(resp.Seed) != epochSeedLen {
+		return nil, fmt.Errorf("invalid epoch seed length: got %d, want %d", len(resp.Seed), epochSeedLen)
+	}
+	return resp, nil
+}
+
 // GetCurrentEpoch queries the current epoch from chain
 func (c *ChainClient) GetCurrentEpoch(ctx context.Context) (*minertypes.QueryEpochResponse, error) {
 	if len(c.grpcEndpoints) > 1 {
@@ -83,7 +102,7 @@ func (c *ChainClient) GetCurrentEpoch(ctx context.Context) (*minertypes.QueryEpo
 	}
 
 	resp, err := queryWithEndpointRotation(ctx, c, func() (*minertypes.QueryEpochResponse, error) {
-		return c.queryClient.Epoch(ctx, &minertypes.QueryEpochRequest{})
+		return queryEpoch(ctx, c.queryClient)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to query epoch: %w", err)
@@ -178,7 +197,7 @@ func (c *ChainClient) getEpochQueryClient(endpoint grpcEndpointConfig) (minertyp
 func queryEpochWithRetries(ctx context.Context, queryClient minertypes.QueryClient) (*minertypes.QueryEpochResponse, error) {
 	var lastErr error
 	for range rpcMaxRetries {
-		resp, err := queryClient.Epoch(ctx, &minertypes.QueryEpochRequest{})
+		resp, err := queryEpoch(ctx, queryClient)
 		if err == nil {
 			return resp, nil
 		}
@@ -341,6 +360,14 @@ func (c *ChainClient) MonitorEpochs(ctx context.Context, epochChan chan<- *miner
 				continue
 			}
 			metricChainReachable.Set(1)
+
+			// Epochs never go backwards on-chain, so a lower value means lastEpoch was bogus or the
+			// endpoint lags. Reset instead of stalling; processEpoch skips an epoch resent after a lag.
+			if epoch.Epoch < lastEpoch {
+				fmt.Printf("Epoch went backwards (%d -> %d); resetting epoch tracker\n", lastEpoch, epoch.Epoch)
+				lastEpoch = epoch.Epoch
+				continue
+			}
 
 			if epoch.Epoch > lastEpoch {
 				lastEpoch = epoch.Epoch

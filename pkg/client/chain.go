@@ -23,8 +23,6 @@ import (
 
 	cmthttp "github.com/cometbft/cometbft/rpc/client/http"
 
-	sdkmath "cosmossdk.io/math"
-
 	"github.com/cosmos/cosmos-sdk/codec"
 	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -36,10 +34,8 @@ import (
 
 	cryptocodec "github.com/cosmos/evm/crypto/codec"
 	"github.com/cosmos/evm/crypto/ethsecp256k1"
-	feemarkettypes "github.com/cosmos/evm/x/feemarket/types"
 
 	"github.com/Ault-Blockchain/ault-miner-node/internal/config"
-	appcfg "github.com/Ault-Blockchain/ault/v2/app/config"
 	accountxtypes "github.com/Ault-Blockchain/ault/v2/x/accountx/types"
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
@@ -63,7 +59,7 @@ func NewChainClient() (*ChainClient, error) {
 // NewChainClientWithKey creates a chain client using an explicit operator key (for auto mode)
 func NewChainClientWithKey(operatorKeyHex string) (*ChainClient, error) {
 	cfg := config.Get()
-	grpcEndpoints, err := parseGRPCEndpoints(cfg.GRPCEndpoint)
+	grpcEndpoints, err := parseGRPCEndpoints(cfg.GRPCEndpoint, cfg.GRPCRequireTLS)
 	if err != nil {
 		return nil, err
 	}
@@ -86,9 +82,6 @@ func NewChainClientWithKey(operatorKeyHex string) (*ChainClient, error) {
 	address := sdk.AccAddress(pubKey.Address())
 
 	log.Printf("Operator address: %s", address.String())
-
-	// Gas prices
-	gasPrices := "10000000" + appcfg.AttoDenom
 
 	// Create interface registry and codec for protobuf handling
 	interfaceRegistry := codectypes.NewInterfaceRegistry()
@@ -113,13 +106,11 @@ func NewChainClientWithKey(operatorKeyHex string) (*ChainClient, error) {
 		authClient:        authtypes.NewQueryClient(conn),
 		accountxClient:    accountxtypes.NewQueryClient(conn),
 		txClient:          txtypes.NewServiceClient(conn),
-		feemarketClient:   feemarkettypes.NewQueryClient(conn),
 		grpcEndpoints:     grpcEndpoints,
 		rpcEndpoints:      rpcEndpoints,
 		epochQueryConns:   make(map[grpcEndpointConfig]*grpc.ClientConn),
 		epochQueryClients: make(map[grpcEndpointConfig]minertypes.QueryClient),
 		chainID:           cfg.ChainID,
-		gasPrices:         gasPrices,
 		privKey:           privKey,
 		address:           address,
 		interfaceRegistry: interfaceRegistry,
@@ -165,16 +156,6 @@ func (c *ChainClient) Close() {
 // GetChainID returns the chain ID
 func (c *ChainClient) GetChainID() string {
 	return c.chainID
-}
-
-// setSignature sets a signature on the tx builder using the private key
-func (c *ChainClient) setSignature(builder authtx.ExtensionOptionsTxBuilder, sequence uint64) error {
-	sig := signingtypes.SignatureV2{
-		PubKey:   c.privKey.PubKey(),
-		Data:     &signingtypes.SingleSignatureData{SignMode: signingtypes.SignMode_SIGN_MODE_DIRECT},
-		Sequence: sequence,
-	}
-	return builder.SetSignatures(sig)
 }
 
 // signTx signs the transaction using the private key
@@ -315,76 +296,16 @@ func (c *ChainClient) refreshAccountSequence(ctx context.Context, addr sdk.AccAd
 	return nil
 }
 
-// computeFees computes transaction fees based on gas and gas prices
-func (c *ChainClient) computeFees(gas uint64) (sdk.Coins, sdkmath.LegacyDec, error) {
-	decs, err := sdk.ParseDecCoins(c.gasPrices)
-	if err != nil {
-		return nil, sdkmath.LegacyDec{}, fmt.Errorf("invalid gas prices: %w", err)
-	}
-
-	// Dynamic fee floor via feemarket params
-	const minGasPriceMargin = 1.1
-	var floor sdkmath.LegacyDec
-	if resp, err := c.feemarketClient.Params(context.Background(), &feemarkettypes.QueryParamsRequest{}); err == nil && resp != nil {
-		floor = resp.Params.MinGasPrice
-		if !floor.IsZero() {
-			mStr := fmt.Sprintf("%.6f", minGasPriceMargin)
-			if m, err := sdkmath.LegacyNewDecFromStr(mStr); err == nil {
-				floor = floor.Mul(m)
-			}
-		}
-	}
-
-	// Enforce floor if present
-	if floor.IsPositive() {
-		for i := range decs {
-			if decs[i].Amount.LT(floor) {
-				decs[i].Amount = floor
-			}
-		}
-	}
-
-	fees := sdk.NewCoins()
-	g := sdkmath.NewIntFromUint64(gas)
-	for _, dc := range decs {
-		amt := dc.Amount.MulInt(g).Ceil().TruncateInt()
-		if !amt.IsZero() {
-			fees = fees.Add(sdk.NewCoin(dc.Denom, amt))
-		}
-	}
-	if fees.IsZero() && decs.Len() > 0 {
-		fees = fees.Add(sdk.NewCoin(decs[0].Denom, sdkmath.NewInt(1)))
-	}
-	return fees, floor, nil
-}
-
-// isFreeGasEligible checks if the current epoch is eligible for free gas.
-// It queries the chain's miner module for the FreeMiningUntilEpoch parameter.
-func (c *ChainClient) isFreeGasEligible(ctx context.Context) bool {
-	params, err := c.GetParams(ctx)
-	if err != nil {
-		return false
-	}
-
-	epochResp, err := c.GetCurrentEpoch(ctx)
-	if err != nil {
-		return false
-	}
-	if epochResp.Epoch >= params.FreeMiningUntilEpoch {
-		return false
-	}
-
-	return true
-}
-
 // Per-msg-type fallback constants mirroring the ault miner module's Min*
 // values. Used only when the chain's accountx Query/FeeFreeGasLimits RPC
 // fails; keep them in sync with the chain — the fee-free ante check requires
 // gas ∈ [minGas, minGas * FeeFreeMaxGasMultiplier / 100], so a wrong value
 // here means the tx is rejected before entering the mempool.
+// Submit-work values follow ault v3 (76k + 27.5k*n), which also falls inside
+// the v2.2.0 window (72k + 27k*n, up to 1.2x).
 const (
-	fallbackMinGasBaseSubmitWork      = uint64(72_000)
-	fallbackMinGasPerSubmitWork       = uint64(77_000)
+	fallbackMinGasBaseSubmitWork      = uint64(76_000)
+	fallbackMinGasPerSubmitWork       = uint64(27_500)
 	fallbackMinGasBaseDelegateMining  = uint64(82_000)
 	fallbackMinGasPerDelegateMining   = uint64(10_000)
 	fallbackMinGasLimitSetOwnerVrfKey = uint64(90_000)
@@ -422,49 +343,6 @@ func (c *ChainClient) feeFreeMinGasOrDefault(ctx context.Context, msg sdk.Msg, u
 	// Last-resort fallback for an unknown msg type: enough to cover a single
 	// submit-work-sized op without tripping the max gas ceiling.
 	return fallbackMinGasBaseSubmitWork + fallbackMinGasPerSubmitWork*unitCount
-}
-
-// simulateGas estimates gas via Service.Simulate
-func (c *ChainClient) simulateGas(ctx context.Context, fromAddr sdk.AccAddress, msg sdk.Msg) (uint64, error) {
-	if err := c.refreshAccountSequence(ctx, fromAddr, false); err != nil {
-		return 0, err
-	}
-
-	builder := c.txConfig.NewTxBuilder()
-	if err := builder.SetMsgs(msg); err != nil {
-		return 0, fmt.Errorf("failed to set msg: %w", err)
-	}
-	builder.SetFeeAmount(sdk.NewCoins())
-	builder.SetGasLimit(0)
-
-	// Set signature with pubkey for simulation
-	extBuilder, ok := builder.(authtx.ExtensionOptionsTxBuilder)
-	if !ok {
-		return 0, fmt.Errorf("tx builder does not support extensions")
-	}
-	if err := c.setSignature(extBuilder, c.nextSeq); err != nil {
-		return 0, err
-	}
-
-	txBytes, err := c.txConfig.TxEncoder()(builder.GetTx())
-	if err != nil {
-		return 0, fmt.Errorf("failed to encode tx for simulate: %w", err)
-	}
-
-	sctx, cancel := context.WithTimeout(ctx, txTimeout)
-	defer cancel()
-	sim, err := c.txClient.Simulate(sctx, &txtypes.SimulateRequest{TxBytes: txBytes})
-	if err != nil {
-		return 0, err
-	}
-	if sim.GetGasInfo() == nil {
-		return 0, fmt.Errorf("simulate returned no gas info")
-	}
-	used := sim.GasInfo.GasUsed
-	if used == 0 {
-		used = 200000
-	}
-	return used, nil
 }
 
 // detectDelivered checks whether a tx with the given hash is already indexed
@@ -526,6 +404,38 @@ func newGRPCConn(endpoint grpcEndpointConfig, protoCodec *codec.ProtoCodec) (*gr
 	)
 }
 
+// healthCheckCodec is reused across CheckGRPCEpoch calls.
+var healthCheckCodec = codec.NewProtoCodec(codectypes.NewInterfaceRegistry())
+
+// CheckGRPCEpoch returns the current epoch from the first configured gRPC
+// endpoint that answers, using the chain client's endpoint and transport rules.
+// It opens short-lived connections and is intended for health checks.
+func CheckGRPCEpoch(ctx context.Context, perTry time.Duration) (uint64, error) {
+	cfg := config.Get()
+	endpoints, err := parseGRPCEndpoints(cfg.GRPCEndpoint, cfg.GRPCRequireTLS)
+	if err != nil {
+		return 0, err
+	}
+	var lastErr error
+	for _, endpoint := range endpoints {
+		conn, err := newGRPCConn(endpoint, healthCheckCodec)
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", endpoint.endpoint, err)
+			continue
+		}
+		qctx, cancel := context.WithTimeout(ctx, perTry)
+		resp, err := queryEpoch(qctx, minertypes.NewQueryClient(conn))
+		cancel()
+		_ = conn.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", endpoint.endpoint, err)
+			continue
+		}
+		return resp.Epoch, nil
+	}
+	return 0, lastErr
+}
+
 func (c *ChainClient) switchToNextGRPCEndpoint() bool {
 	c.endpointMu.Lock()
 	defer c.endpointMu.Unlock()
@@ -551,7 +461,6 @@ func (c *ChainClient) switchToNextGRPCEndpoint() bool {
 		c.authClient = authtypes.NewQueryClient(conn)
 		c.accountxClient = accountxtypes.NewQueryClient(conn)
 		c.txClient = txtypes.NewServiceClient(conn)
-		c.feemarketClient = feemarkettypes.NewQueryClient(conn)
 		c.grpcEndpoints = append(c.grpcEndpoints[offset:], c.grpcEndpoints[:offset]...)
 		log.Printf("switching gRPC endpoint from %s to %s", oldEndpoint, next.endpoint)
 		if oldConn != nil {
@@ -603,11 +512,13 @@ func isOutOfGas(raw string) bool {
 	return strings.Contains(s, "out of gas") || strings.Contains(s, "insufficient gas")
 }
 
-func parseGRPCEndpoints(raw string) ([]grpcEndpointConfig, error) {
+// parseGRPCEndpoints parses the comma-separated CHAIN_GRPC list. With requireTLS,
+// every endpoint uses TLS and plaintext schemes are rejected.
+func parseGRPCEndpoints(raw string, requireTLS bool) ([]grpcEndpointConfig, error) {
 	parts := splitEndpointList(raw)
 	endpoints := make([]grpcEndpointConfig, 0, len(parts))
 	for _, part := range parts {
-		endpoint, useTLS, serverName, err := normalizeGRPCEndpoint(part)
+		endpoint, useTLS, serverName, err := normalizeGRPCEndpoint(part, requireTLS)
 		if err != nil {
 			return nil, err
 		}
@@ -648,7 +559,7 @@ func splitEndpointList(raw string) []string {
 }
 
 // normalizeGRPCEndpoint parses a CHAIN_GRPC entry and returns host:port plus TLS hints.
-func normalizeGRPCEndpoint(raw string) (endpoint string, useTLS bool, serverName string, err error) {
+func normalizeGRPCEndpoint(raw string, requireTLS bool) (endpoint string, useTLS bool, serverName string, err error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", false, "", fmt.Errorf("gRPC endpoint is empty")
@@ -667,6 +578,9 @@ func normalizeGRPCEndpoint(raw string) (endpoint string, useTLS bool, serverName
 			useTLS = false
 		default:
 			return "", false, "", fmt.Errorf("unsupported CHAIN_GRPC scheme: %s", u.Scheme)
+		}
+		if requireTLS && !useTLS {
+			return "", false, "", fmt.Errorf("CHAIN_GRPC endpoint %s uses a plaintext scheme but %s=true", raw, config.EnvChainGRPCTLS)
 		}
 
 		host := u.Host
@@ -693,14 +607,18 @@ func normalizeGRPCEndpoint(raw string) (endpoint string, useTLS bool, serverName
 
 	endpoint = raw
 	if !strings.Contains(endpoint, ":") {
-		endpoint = endpoint + ":9090"
+		if requireTLS {
+			endpoint = endpoint + ":443"
+		} else {
+			endpoint = endpoint + ":9090"
+		}
 	}
 	serverName = endpoint
 	if h, _, err := net.SplitHostPort(endpoint); err == nil {
 		serverName = h
 	}
 	// Infer TLS for port 443 when no scheme is provided
-	if strings.HasSuffix(endpoint, ":443") {
+	if requireTLS || strings.HasSuffix(endpoint, ":443") {
 		return endpoint, true, serverName, nil
 	}
 	return endpoint, false, serverName, nil

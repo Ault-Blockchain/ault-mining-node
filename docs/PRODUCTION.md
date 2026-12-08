@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **AULT Account**: Account with AULT tokens for gas fees
+- **AULT Account**: Operator account opened for fee-free miner txs
 - **Mining License(s)**: Owned or delegated mining licenses
 - **Access to Ault Node**: gRPC and RPC endpoints
 
@@ -46,6 +46,9 @@ CHAIN_ID=ault_10904-1
 # Multiple endpoints can be configured as comma-separated fallbacks:
 # CHAIN_GRPC=grpc-1.example:9090,grpc-2.example:9090
 # CHAIN_RPC=https://rpc-1.example,https://rpc-2.example
+
+# Require TLS for every gRPC endpoint (no plaintext fallback; default port 443):
+# CHAIN_GRPC_TLS=true
 
 # Network (Mainnet)
 #CHAIN_GRPC=COMING SOON

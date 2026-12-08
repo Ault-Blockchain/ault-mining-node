@@ -8,7 +8,6 @@ import (
 
 	tmhash "github.com/cometbft/cometbft/crypto/tmhash"
 
-	sdkmath "cosmossdk.io/math"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	authtx "github.com/cosmos/cosmos-sdk/x/auth/tx"
@@ -29,10 +28,9 @@ func unitCountForMsg(msg sdk.Msg) uint64 {
 }
 
 const (
-	txMaxRetries    = 3
-	txRetryDelay    = 500 * time.Millisecond
-	txGasAdjustment = 1.2
-	txTimeout       = 30 * time.Second
+	txMaxRetries = 3
+	txRetryDelay = 500 * time.Millisecond
+	txTimeout    = 30 * time.Second
 )
 
 // BatchSubmitWork creates and broadcasts a MsgBatchSubmitWork transaction
@@ -148,44 +146,13 @@ func (c *ChainClient) buildSignAndBroadcast(ctx context.Context, fromAddr sdk.Ac
 
 	for endpointAttempt := 0; endpointAttempt < len(c.grpcEndpoints); endpointAttempt++ {
 		for attempt := 0; attempt <= txMaxRetries; attempt++ {
-			// Check free gas eligibility FIRST with original gas limit
-			// This must be done before gas adjustment to stay within FreeMiningMaxGasLimit
-			var estGas uint64
-			var fees sdk.Coins
-			var floor sdkmath.LegacyDec
-			var simGas uint64
-			useFreeGas := c.isFreeGasEligible(ctx)
-
-			if useFreeGas {
-				// Use original gas limit to stay within free gas limit (no 1.2x adjustment)
-				estGas = gasLimit
-				simGas = gasLimit
-				fees = sdk.NewCoins()
-			} else {
-				// Simulate gas and apply adjustment for paid transactions
-				var simErr error
-				simGas, simErr = c.simulateGas(ctx, fromAddr, msg)
-				if simErr != nil {
-					simGas = gasLimit
-				}
-				estGas = uint64(float64(simGas)*txGasAdjustment + 0.9999)
-				if estGas < gasLimit {
-					estGas = gasLimit
-				}
-				var feeErr error
-				fees, floor, feeErr = c.computeFees(estGas)
-				if feeErr != nil {
-					return "", feeErr
-				}
-			}
-
-			// Build tx fresh each attempt
+			// Build tx fresh each attempt. Miner txs are always fee-free; the fee is never derived from gRPC responses.
 			builder := c.txConfig.NewTxBuilder()
 			if err := builder.SetMsgs(msg); err != nil {
 				return "", fmt.Errorf("failed to set msg: %w", err)
 			}
-			builder.SetGasLimit(estGas)
-			builder.SetFeeAmount(fees)
+			builder.SetGasLimit(gasLimit)
+			builder.SetFeeAmount(sdk.NewCoins())
 
 			// Sign using private key
 			extBuilder, ok := builder.(authtx.ExtensionOptionsTxBuilder)
@@ -206,18 +173,7 @@ func (c *ChainClient) buildSignAndBroadcast(ctx context.Context, fromAddr sdk.Ac
 			preHash := fmt.Sprintf("%X", tmhash.Sum(txBytes))
 			mode := txtypes.BroadcastMode_BROADCAST_MODE_SYNC
 
-			// Concise logging of gas/fees/mode/seq
-			if attempt == 0 {
-				if useFreeGas {
-					log.Printf("tx gas: used=%d fee=FREE mode=%s seq=%d", estGas, mode.String(), c.nextSeq)
-				} else if !floor.IsZero() {
-					log.Printf("tx gas: sim=%d adj=%.2f used=%d fee=%s floor=%s mode=%s seq=%d", simGas, txGasAdjustment, estGas, fees.String(), floor.String(), mode.String(), c.nextSeq)
-				} else {
-					log.Printf("tx gas: sim=%d adj=%.2f used=%d fee=%s mode=%s seq=%d", simGas, txGasAdjustment, estGas, fees.String(), mode.String(), c.nextSeq)
-				}
-			} else {
-				log.Printf("retry #%d: gas used=%d fee=%s mode=%s seq=%d", attempt, estGas, fees.String(), mode.String(), c.nextSeq)
-			}
+			log.Printf("tx attempt=%d gas_limit=%d fee=FREE mode=%s seq=%d", attempt, gasLimit, mode, c.nextSeq)
 			bctx, cancel := context.WithTimeout(ctx, txTimeout)
 			defer cancel()
 			resp, err := c.txClient.BroadcastTx(bctx, &txtypes.BroadcastTxRequest{TxBytes: txBytes, Mode: mode})
@@ -239,9 +195,8 @@ func (c *ChainClient) buildSignAndBroadcast(ctx context.Context, fromAddr sdk.Ac
 					c.nextSeq = expected
 					return "", fmt.Errorf("sequence mismatch (expected %d, got %d)", expected, got)
 				} else if isOutOfGas(raw) {
-					gasLimit = uint64(float64(estGas)*1.3 + 0.9999)
-					log.Printf("out of gas reported; increasing gas to %d and retrying", gasLimit)
-					lastErr = fmt.Errorf("out of gas, retrying with higher limit")
+					// Raising gas would leave the fee-free gas window, so retrying can't help.
+					return "", fmt.Errorf("out of gas at fee-free gas limit %d: %s", gasLimit, raw)
 				} else if isChainDuplicateSubmission(raw) {
 					// Credit already recorded on-chain (HA peer beat us); resigning cannot undo it.
 					return "", fmt.Errorf("tx failed code=%d: %s", resp.TxResponse.Code, raw)
@@ -280,8 +235,8 @@ func (c *ChainClient) buildSignAndBroadcast(ctx context.Context, fromAddr sdk.Ac
 	return txHash, fmt.Errorf("broadcast failed without explicit error")
 }
 
-// broadcastTransaction broadcasts a transaction using operator funds. Gas is
-// derived from the chain's fee-free min gas settings for the msg type.
+// broadcastTransaction broadcasts a fee-free transaction. Gas is derived from
+// the chain's fee-free min gas settings for the msg type.
 func (c *ChainClient) broadcastTransaction(ctx context.Context, fromAddr sdk.AccAddress, msg sdk.Msg) (string, error) {
 	return c.buildSignAndBroadcast(ctx, fromAddr, msg)
 }

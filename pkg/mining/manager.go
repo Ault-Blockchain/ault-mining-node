@@ -181,6 +181,13 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 		epochInfo = currentEpoch
 	}
 
+	// MonitorEpochs can resend an epoch (e.g. a lagging endpoint after a reset), and the jump above
+	// can land on one already processed. Skip it so VRF/PoW work isn't redone or resubmitted.
+	if epochInfo.Epoch == atomic.LoadUint64(&m.stats.LastProcessedEpoch) {
+		log.Printf("Epoch %d already processed; skipping", epochInfo.Epoch)
+		return
+	}
+
 	if m.stats.StartEpoch == 0 {
 		m.stats.StartEpoch = epochInfo.Epoch
 		atomic.StoreUint64(&m.stats.LastProcessedEpoch, 0)
@@ -434,7 +441,7 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 			log.Printf("⏱️  Submission window already closed for target epoch - check broadcast latency and window params")
 			reason = "epoch_out_of_window"
 		} else {
-			log.Printf("💡 Check chain connection and account balance for gas")
+			log.Printf("💡 Check chain connection and that the operator account is opened for fee-free txs")
 			reason = "send_failed"
 		}
 		// Aggregate by reason only; a per-license_id label would explode
