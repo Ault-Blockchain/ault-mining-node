@@ -10,6 +10,8 @@ A production-ready mining client for the Ault blockchain. Uses VRF-based mining 
 - **Auto-Detection**: Automatically detects delegated licenses
 - **REST API**: Built-in health check endpoint
 
+The miner signs only fee-free transactions with a zero fee. If the chain no longer allows fee-free mining, including after `FreeMiningUntilEpoch`, submissions fail without switching to paid transactions. Opening the operator account still requires the on-chain opening fee and transaction gas described below.
+
 ## Quick Start
 
 ### 1. Build
