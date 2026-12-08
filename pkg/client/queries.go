@@ -361,8 +361,8 @@ func (c *ChainClient) MonitorEpochs(ctx context.Context, epochChan chan<- *miner
 			}
 			metricChainReachable.Set(1)
 
-			// Epochs never go backwards on-chain, so a lower value means lastEpoch was bogus.
-			// Reset instead of stalling; the next real advance is sent as usual.
+			// Epochs never go backwards on-chain, so a lower value means lastEpoch was bogus or the
+			// endpoint lags. Reset instead of stalling; processEpoch skips an epoch resent after a lag.
 			if epoch.Epoch < lastEpoch {
 				fmt.Printf("Epoch went backwards (%d -> %d); resetting epoch tracker\n", lastEpoch, epoch.Epoch)
 				lastEpoch = epoch.Epoch

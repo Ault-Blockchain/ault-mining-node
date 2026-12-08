@@ -186,6 +186,16 @@ func TestProcessEpochJumpsToCurrentEpoch(t *testing.T) {
 	assert.Equal(t, uint64(120), chainClient.submissions[0][0].Epoch)
 	assert.Equal(t, uint64(120), manager.stats.StartEpoch)
 	assert.Equal(t, uint64(120), atomic.LoadUint64(&manager.stats.LastProcessedEpoch))
+
+	// A resent epoch, directly or via the jump, must not be processed again.
+	for _, epoch := range []uint64{120, 100} {
+		manager.processEpoch(context.Background(), &minertypes.QueryEpochResponse{
+			Epoch:     epoch,
+			Seed:      staleSeed,
+			Threshold: threshold,
+		})
+	}
+	assert.Len(t, chainClient.submissions, 1)
 }
 
 func TestProcessEpochFallsBackToQueuedEpochWhenCurrentEpochQueryFails(t *testing.T) {
