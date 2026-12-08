@@ -10,13 +10,32 @@ import (
 	accountxtypes "github.com/Ault-Blockchain/ault/v2/x/accountx/types"
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
+	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/types/query"
+	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 )
 
 // feeFreeGasLimitsTTL is how long the cached fee-free gas limits stay fresh.
 // The values only change on chain upgrades, so a short TTL is plenty to pick
 // them up automatically without hammering the query on every tx.
 const feeFreeGasLimitsTTL = 30 * time.Second
+
+func (c *ChainClient) getAccount(ctx context.Context, addr sdk.AccAddress) (sdk.AccountI, error) {
+	resp, err := queryWithEndpointRotation(ctx, c, func() (*authtypes.QueryAccountResponse, error) {
+		return c.authClient.Account(ctx, &authtypes.QueryAccountRequest{Address: addr.String()})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to query account: %w", err)
+	}
+	if resp == nil || resp.Account == nil {
+		return nil, fmt.Errorf("empty account response")
+	}
+	var account sdk.AccountI
+	if err := c.interfaceRegistry.UnpackAny(resp.Account, &account); err != nil {
+		return nil, fmt.Errorf("failed to unpack account: %w", err)
+	}
+	return account, nil
+}
 
 // EnsureAccountOpened checks the operator's prerequisite for fee-free mining.
 func (c *ChainClient) EnsureAccountOpened(ctx context.Context) error {
