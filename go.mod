@@ -4,7 +4,6 @@ go 1.25.8
 
 require (
 	cosmossdk.io/log v1.6.1
-	cosmossdk.io/math v1.5.3
 	github.com/Ault-Blockchain/ault/v2 v2.0.0
 	github.com/ProtonMail/go-ecvrf v0.0.1
 	github.com/cometbft/cometbft v0.38.21
@@ -27,6 +26,7 @@ require (
 	cosmossdk.io/core v0.11.3 // indirect
 	cosmossdk.io/depinject v1.2.1 // indirect
 	cosmossdk.io/errors v1.0.2 // indirect
+	cosmossdk.io/math v1.5.3 // indirect
 	cosmossdk.io/schema v1.1.0 // indirect
 	cosmossdk.io/store v1.1.2 // indirect
 	cosmossdk.io/x/tx v0.14.0 // indirect

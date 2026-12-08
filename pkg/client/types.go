@@ -14,8 +14,6 @@ import (
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 
-	feemarkettypes "github.com/cosmos/evm/x/feemarket/types"
-
 	accountxtypes "github.com/Ault-Blockchain/ault/v2/x/accountx/types"
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
@@ -29,13 +27,11 @@ type ChainClient struct {
 	authClient        authtypes.QueryClient
 	accountxClient    accountxtypes.QueryClient
 	txClient          txtypes.ServiceClient
-	feemarketClient   feemarkettypes.QueryClient
 	grpcEndpoints     []grpcEndpointConfig
 	rpcEndpoints      []string
 	epochQueryConns   map[grpcEndpointConfig]*grpc.ClientConn
 	epochQueryClients map[grpcEndpointConfig]minertypes.QueryClient
 	chainID           string
-	gasPrices         string
 
 	// Operator key for signing
 	privKey cryptotypes.PrivKey

@@ -434,7 +434,7 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 			log.Printf("⏱️  Submission window already closed for target epoch - check broadcast latency and window params")
 			reason = "epoch_out_of_window"
 		} else {
-			log.Printf("💡 Check chain connection and account balance for gas")
+			log.Printf("💡 Check chain connection and that the operator account is opened for fee-free txs")
 			reason = "send_failed"
 		}
 		// Aggregate by reason only; a per-license_id label would explode
