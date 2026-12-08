@@ -3,7 +3,7 @@
 ## Prerequisites
 
 - **AULT Account**: Operator account opened for fee-free miner txs
-- **Mining License(s)**: Owned or delegated mining licenses
+- **Mining License(s)**: Licenses delegated from the owner wallet to a separate operator wallet
 - **Access to Ault Node**: gRPC and RPC endpoints
 
 ## Installation
@@ -63,7 +63,7 @@ MINER_BATCH_SIZE=500        # max submissions per batch (capped at 500; <=0 = fa
 
 ### 3. Register VRF Key
 
-Submit VRF public key to chain. Required before mining - chain verifies proofs against this key. Note that the operator key must either ALREADY have a license delegated to it or own a license in order to set the VRF key.
+Submit VRF public key to chain. Required before mining - chain verifies proofs against this key. Delegate licenses to the separate operator wallet before registering its VRF key. Self-mining with the license owner key is not supported.
 
 ```bash
 aultmined set-key
@@ -71,7 +71,7 @@ aultmined set-key
 
 ### 4. Start Mining
 
-Begin continuous mining. Auto-detects owned and delegated licenses.
+Begin continuous mining. Auto-detects licenses delegated to the operator.
 
 ```bash
 aultmined mine --yes

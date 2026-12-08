@@ -5,9 +5,9 @@ A production-ready mining client for the Ault blockchain. Uses VRF-based mining 
 ## Features
 
 - **Batch Submission**: Automatically batches winning submissions to save gas costs
-- **Multi-License Support**: Mine with multiple licenses (owned or delegated)
+- **Multi-License Support**: Mine with multiple licenses delegated to a separate operator wallet
 - **VRF-Based Mining**: Secure random number generation for fair mining
-- **Auto-Detection**: Automatically detects owned and delegated licenses
+- **Auto-Detection**: Automatically detects delegated licenses
 - **REST API**: Built-in health check endpoint
 
 ## Quick Start
@@ -18,6 +18,8 @@ A production-ready mining client for the Ault blockchain. Uses VRF-based mining 
 cd miner
 make build
 ```
+
+Use a separate operator wallet and delegate mining licenses to it from the license owner wallet. See [Operator Mode](#operator-mode-mining-pool) for the registration and delegation commands. Self-mining with the license owner key is not supported.
 
 ### 2. Generate VRF Key
 
@@ -58,7 +60,7 @@ See **[Fly.io Deployment Guide](docs/FLY_DEPLOYMENT.md)**.
 | `aultmined keygen`     | Generate new secp256k1 operator wallet   |
 | `aultmined vrfkeygen`  | Generate new Ed25519 VRF keypair         |
 | `aultmined set-key`    | Register VRF public key on-chain         |
-| `aultmined mine`       | Start mining with all detected licenses  |
+| `aultmined mine`       | Start mining with delegated licenses  |
 | `aultmined mine --yes` | Start mining without confirmation prompt |
 
 ## Environment Variables

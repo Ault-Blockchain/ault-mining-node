@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"os"
 	"sync"
@@ -41,6 +42,8 @@ type fakeChainClient struct {
 	currentEpoch      *minertypes.QueryEpochResponse
 	currentErr        error
 	delegatedLicenses []uint64
+	delegatedErr      error
+	ownedLicenses     []uint64
 	submissions       [][]minertypes.WorkSubmission
 	mu                sync.Mutex
 }
@@ -58,10 +61,13 @@ func (f *fakeChainClient) GetLicenseMinerInfo(ctx context.Context, licenseID uin
 }
 
 func (f *fakeChainClient) GetOwnedLicenses(ctx context.Context, owner string) ([]uint64, error) {
-	return nil, nil
+	return f.ownedLicenses, nil
 }
 
 func (f *fakeChainClient) GetDelegatedLicenses(ctx context.Context, operator string) ([]uint64, error) {
+	if f.delegatedErr != nil {
+		return nil, f.delegatedErr
+	}
 	if f.delegatedLicenses != nil {
 		return f.delegatedLicenses, nil
 	}
@@ -100,6 +106,36 @@ func (f *fakeChainClient) GetChainID() string {
 }
 
 func (f *fakeChainClient) Close() {}
+
+func TestNewMinerManagerDelegatedLicenses(t *testing.T) {
+	priv, err := ecvrf.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	t.Setenv(config.EnvVRFKey, hex.EncodeToString(priv.Bytes()))
+	for _, tc := range []struct {
+		name             string
+		owned, delegated []uint64
+		queryErr         error
+		wantErr          string
+	}{
+		{name: "delegated", delegated: []uint64{2}},
+		{name: "owned and delegated", owned: []uint64{1}, delegated: []uint64{2}},
+		{name: "owned only", owned: []uint64{1}, delegated: []uint64{}, wantErr: "self-mining is not supported"},
+		{name: "awaiting delegation", delegated: []uint64{}},
+		{name: "query failure", queryErr: errors.New("rpc unavailable"), wantErr: "rpc unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeChainClient{ownedLicenses: tc.owned, delegatedLicenses: tc.delegated, delegatedErr: tc.queryErr}
+			manager, err := NewMinerManager(f)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.delegated, manager.GetLicenses())
+			assert.Len(t, manager.stats.LicenseStats, len(tc.delegated))
+		})
+	}
+}
 
 func TestBuildOwnerPoP(t *testing.T) {
 	owner := sdk.AccAddress([]byte("test_owner__________"))

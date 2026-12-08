@@ -38,45 +38,21 @@ func NewMinerManager(chainClient ChainClient) (*MinerManager, error) {
 	}
 	log.Printf("Owner address: %s", ownerAddr.String())
 
-	// Auto-detect licenses from chain (both owned and delegated) in parallel
-	log.Printf("Auto-detecting licenses from chain...")
-
-	var licenses []uint64
-	var ownedLicenses, delegatedLicenses []uint64
-	var ownedErr, delegatedErr error
-	var wg sync.WaitGroup
-
-	// Query owned and delegated licenses
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		ownedLicenses, ownedErr = chainClient.GetOwnedLicenses(context.Background(), ownerAddr.String())
-	}()
-	go func() {
-		defer wg.Done()
-		delegatedLicenses, delegatedErr = chainClient.GetDelegatedLicenses(context.Background(), ownerAddr.String())
-	}()
-	wg.Wait()
-
-	// Process results
-	if ownedErr != nil {
-		log.Printf("Warning: Failed to query owned licenses: %v", ownedErr)
-	} else if len(ownedLicenses) > 0 {
-		log.Printf("Auto-detected %d owned license(s)", len(ownedLicenses))
-		licenses = append(licenses, ownedLicenses...)
+	licenses, err := chainClient.GetDelegatedLicenses(context.Background(), ownerAddr.String())
+	if err != nil {
+		return nil, fmt.Errorf("failed to query delegated licenses: %w", err)
 	}
-
-	if delegatedErr != nil {
-		log.Printf("Warning: Failed to query delegated licenses: %v", delegatedErr)
-	} else if len(delegatedLicenses) > 0 {
-		log.Printf("Auto-detected %d delegated license(s)", len(delegatedLicenses))
-		licenses = append(licenses, delegatedLicenses...)
-	}
-
 	if len(licenses) == 0 {
-		log.Printf("No licenses found for %s", ownerAddr.String())
+		owned, err := chainClient.GetOwnedLicenses(context.Background(), ownerAddr.String())
+		if err != nil {
+			return nil, fmt.Errorf("failed to query owned licenses: %w", err)
+		}
+		if len(owned) > 0 {
+			return nil, fmt.Errorf("self-mining is not supported: delegate licenses from the owner wallet to a separate operator wallet and configure MINER_OPERATOR_KEY with the operator key")
+		}
+		log.Printf("No delegated licenses found for %s; waiting for delegation", ownerAddr.String())
 	} else {
-		log.Printf("Total licenses to mine: %d", len(licenses))
+		log.Printf("Auto-detected %d delegated license(s)", len(licenses))
 	}
 
 	// Initialize statistics

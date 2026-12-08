@@ -5,7 +5,7 @@ Run the Ault miner on Windows using pre-built binaries.
 ## Prerequisites
 
 - Windows 10 or 11 (64-bit)
-- Mining license(s) owned or delegated to your account
+- Mining licenses delegated from the owner wallet to a separate operator wallet
 
 ## Quick Start
 
@@ -15,11 +15,9 @@ Download `aultmined-windows-amd64.exe` from [GitHub Releases](https://github.com
 
 If Windows Defender SmartScreen blocks it: click **More info** > **Run anyway**, or right-click the file > Properties > check **Unblock**.
 
-### 2. Choose Your Setup
+### 2. Set Up an Operator Wallet
 
-**Option A - Self-mining (simplest):** Use the private key of the wallet that owns your licenses. Skip to step 3.
-
-**Option B - Delegation (recommended for security):**
+Use a separate operator wallet. Self-mining with the license owner key is not supported.
 
 1. Generate a fresh operator wallet:
    ```powershell
@@ -41,7 +39,7 @@ Save the private key.
 Set environment variables in PowerShell:
 
 ```powershell
-# Use your license-owning wallet's key (Option A) or the new operator key (Option B)
+# Use the separate operator wallet key
 $env:MINER_OPERATOR_KEY = "<private-key-hex>"
 $env:MINER_VRF_KEY = "<vrf-private-key-hex>"
 $env:CHAIN_GRPC = "test-grpc.cloud.aultblockchain.xyz:9090"
@@ -61,4 +59,4 @@ $env:CHAIN_ID = "ault_10904-1"
 .\aultmined-windows-amd64.exe mine --yes
 ```
 
-The miner auto-detects owned and delegated licenses. Logs print to the console.
+The miner auto-detects licenses delegated to the operator. Logs print to the console.

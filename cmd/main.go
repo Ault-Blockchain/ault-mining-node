@@ -254,8 +254,8 @@ func getVRFPubKeyHex(vrfKeyHex string) string {
 func mineCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "mine",
-		Short:   "Start mining with auto-detected licenses",
-		Long:    `Start the mining client. Automatically detects owned licenses and mines using the owner's VRF key.`,
+		Short:   "Start mining with auto-detected delegated licenses",
+		Long:    `Start the mining client with a separate operator wallet. Automatically detects licenses delegated to the operator and mines using its VRF key.`,
 		PreRunE: loadConfig,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			continuous, _ := cmd.Flags().GetBool("continuous")
