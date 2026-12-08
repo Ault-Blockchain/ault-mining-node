@@ -165,6 +165,7 @@ setup: check-tools deps
 	@echo ""
 	@echo "Optional environment variables:"
 	@echo "  CHAIN_GRPC          - gRPC endpoint (default: localhost:9090)"
+	@echo "  CHAIN_GRPC_TLS      - Require TLS for all gRPC endpoints (default: false)"
 	@echo "  CHAIN_RPC           - RPC endpoint (default: localhost:26657)"
 	@echo "  MINER_API_PORT      - API server port (default: 8080)"
 	@echo ""

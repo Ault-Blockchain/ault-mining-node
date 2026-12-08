@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **AULT Account**: Account with AULT tokens for gas fees
+- **AULT Account**: Operator account opened for fee-free miner txs
 - **Mining License(s)**: Owned or delegated mining licenses
 - **Access to Ault Node**: gRPC and RPC endpoints
 

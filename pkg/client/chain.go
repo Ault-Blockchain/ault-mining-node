@@ -372,17 +372,17 @@ type grpcEndpointConfig struct {
 	serverName string
 }
 
-func (e grpcEndpointConfig) transportCredentials() credentials.TransportCredentials {
-	if e.useTLS {
-		return credentials.NewTLS(&tls.Config{ServerName: e.serverName})
-	}
-	return insecure.NewCredentials()
-}
-
 func newGRPCConn(endpoint grpcEndpointConfig, protoCodec *codec.ProtoCodec) (*grpc.ClientConn, error) {
+	var transportCreds credentials.TransportCredentials
+	if endpoint.useTLS {
+		transportCreds = credentials.NewTLS(&tls.Config{ServerName: endpoint.serverName})
+	} else {
+		transportCreds = insecure.NewCredentials()
+	}
+
 	return grpc.NewClient(
 		endpoint.endpoint,
-		grpc.WithTransportCredentials(endpoint.transportCredentials()),
+		grpc.WithTransportCredentials(transportCreds),
 		grpc.WithDefaultCallOptions(
 			grpc.ForceCodec(protoCodec.GRPCCodec()),
 			grpc.MaxCallRecvMsgSize(10*1024*1024),
@@ -402,6 +402,38 @@ func newGRPCConn(endpoint grpcEndpointConfig, protoCodec *codec.ProtoCodec) (*gr
 			MinConnectTimeout: 5 * time.Second,
 		}),
 	)
+}
+
+// healthCheckCodec is reused across CheckGRPCEpoch calls.
+var healthCheckCodec = codec.NewProtoCodec(codectypes.NewInterfaceRegistry())
+
+// CheckGRPCEpoch returns the current epoch from the first configured gRPC
+// endpoint that answers, using the chain client's endpoint and transport rules.
+// It opens short-lived connections and is intended for health checks.
+func CheckGRPCEpoch(ctx context.Context, perTry time.Duration) (uint64, error) {
+	cfg := config.Get()
+	endpoints, err := parseGRPCEndpoints(cfg.GRPCEndpoint, cfg.GRPCRequireTLS)
+	if err != nil {
+		return 0, err
+	}
+	var lastErr error
+	for _, endpoint := range endpoints {
+		conn, err := newGRPCConn(endpoint, healthCheckCodec)
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", endpoint.endpoint, err)
+			continue
+		}
+		qctx, cancel := context.WithTimeout(ctx, perTry)
+		resp, err := queryEpoch(qctx, minertypes.NewQueryClient(conn))
+		cancel()
+		_ = conn.Close()
+		if err != nil {
+			lastErr = fmt.Errorf("%s: %w", endpoint.endpoint, err)
+			continue
+		}
+		return resp.Epoch, nil
+	}
+	return 0, lastErr
 }
 
 func (c *ChainClient) switchToNextGRPCEndpoint() bool {

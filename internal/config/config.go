@@ -32,9 +32,8 @@ const (
 
 // Config holds all miner configuration values
 type Config struct {
-	GRPCEndpoint string
-	// GRPCRequireTLS forces TLS for every CHAIN_GRPC endpoint (no plaintext fallback)
-	GRPCRequireTLS bool
+	GRPCEndpoint   string
+	GRPCRequireTLS bool // Require TLS for every CHAIN_GRPC endpoint (no plaintext fallback)
 	RPCEndpoint    string
 	ChainID        string
 	APIPort        string
@@ -58,7 +57,7 @@ func Load() error {
 		if v := os.Getenv(EnvChainGRPCTLS); v != "" {
 			parsed, err := strconv.ParseBool(v)
 			if err != nil {
-				cfgErr = fmt.Errorf("invalid %s %q: expected true or false", EnvChainGRPCTLS, v)
+				cfgErr = fmt.Errorf("invalid %s: %w", EnvChainGRPCTLS, err)
 				return
 			}
 			grpcRequireTLS = parsed

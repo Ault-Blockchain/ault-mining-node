@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"google.golang.org/grpc"
 
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
@@ -18,24 +19,22 @@ func (f fakeEpochQueryClient) Epoch(context.Context, *minertypes.QueryEpochReque
 	return f.resp, nil
 }
 
-func TestQueryEpochValidatesResponse(t *testing.T) {
+func TestQueryEpochValidatesSeed(t *testing.T) {
 	tests := []struct {
 		name    string
 		resp    *minertypes.QueryEpochResponse
 		wantErr bool
 	}{
-		{"valid", &minertypes.QueryEpochResponse{Epoch: 1, Seed: make([]byte, epochSeedLen)}, false},
-		{"nil response", nil, true},
-		{"empty seed", &minertypes.QueryEpochResponse{Epoch: 1}, true},
-		{"short seed", &minertypes.QueryEpochResponse{Epoch: 1, Seed: make([]byte, 4)}, true},
-		{"long seed", &minertypes.QueryEpochResponse{Epoch: 1, Seed: make([]byte, 64)}, true},
+		{name: "valid", resp: &minertypes.QueryEpochResponse{Epoch: 1, Seed: make([]byte, epochSeedLen)}},
+		{name: "nil response", wantErr: true},
+		{name: "empty seed", resp: &minertypes.QueryEpochResponse{Epoch: 1}, wantErr: true},
+		{name: "short seed", resp: &minertypes.QueryEpochResponse{Epoch: 1, Seed: make([]byte, 4)}, wantErr: true},
+		{name: "long seed", resp: &minertypes.QueryEpochResponse{Epoch: 1, Seed: make([]byte, 64)}, wantErr: true},
 	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			_, err := queryEpoch(context.Background(), fakeEpochQueryClient{resp: tc.resp})
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("queryEpoch() err = %v, wantErr %v", err, tc.wantErr)
-			}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := queryEpoch(context.Background(), fakeEpochQueryClient{resp: tt.resp})
+			assert.Equal(t, tt.wantErr, err != nil, "err = %v", err)
 		})
 	}
 }

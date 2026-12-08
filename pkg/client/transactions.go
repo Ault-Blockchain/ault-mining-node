@@ -146,9 +146,7 @@ func (c *ChainClient) buildSignAndBroadcast(ctx context.Context, fromAddr sdk.Ac
 
 	for endpointAttempt := 0; endpointAttempt < len(c.grpcEndpoints); endpointAttempt++ {
 		for attempt := 0; attempt <= txMaxRetries; attempt++ {
-			// Build tx fresh each attempt. Miner txs are always fee-free: the fee is
-			// never derived from gRPC responses, so a malicious endpoint can't make us
-			// sign a paid tx.
+			// Build tx fresh each attempt. Miner txs are always fee-free; the fee is never derived from gRPC responses.
 			builder := c.txConfig.NewTxBuilder()
 			if err := builder.SetMsgs(msg); err != nil {
 				return "", fmt.Errorf("failed to set msg: %w", err)
@@ -175,12 +173,7 @@ func (c *ChainClient) buildSignAndBroadcast(ctx context.Context, fromAddr sdk.Ac
 			preHash := fmt.Sprintf("%X", tmhash.Sum(txBytes))
 			mode := txtypes.BroadcastMode_BROADCAST_MODE_SYNC
 
-			// Concise logging of gas/mode/seq
-			if attempt == 0 {
-				log.Printf("tx gas: used=%d fee=FREE mode=%s seq=%d", gasLimit, mode.String(), c.nextSeq)
-			} else {
-				log.Printf("retry #%d: gas used=%d fee=FREE mode=%s seq=%d", attempt, gasLimit, mode.String(), c.nextSeq)
-			}
+			log.Printf("tx attempt=%d gas_limit=%d fee=FREE mode=%s seq=%d", attempt, gasLimit, mode, c.nextSeq)
 			bctx, cancel := context.WithTimeout(ctx, txTimeout)
 			defer cancel()
 			resp, err := c.txClient.BroadcastTx(bctx, &txtypes.BroadcastTxRequest{TxBytes: txBytes, Mode: mode})
