@@ -17,13 +17,11 @@ ARG GOPRIVATE=github.com/Ault-Blockchain/*
 
 # Copy go.mod and go.sum
 COPY go.mod go.sum ./
+COPY scripts/with-github-auth.sh /usr/local/bin/with-github-auth
 
 # Download dependencies with secret for private repos
 RUN --mount=type=secret,id=GH_PAT \
-    if [ -f /run/secrets/GH_PAT ]; then \
-      git config --global url."https://$(cat /run/secrets/GH_PAT):@github.com/".insteadOf "https://github.com/"; \
-    fi && \
-    go mod download
+    sh /usr/local/bin/with-github-auth go mod download
 
 # Copy source code
 COPY . .
