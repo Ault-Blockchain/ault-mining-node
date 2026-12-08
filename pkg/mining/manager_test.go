@@ -1,6 +1,7 @@
 package mining
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -31,15 +32,17 @@ import (
 func TestMain(m *testing.M) {
 	// Set up environment for tests
 	os.Setenv("CHAIN_ID", "ault_904-1")
+	os.Unsetenv(config.EnvBatchSize)
 	config.Load()
 	os.Exit(m.Run())
 }
 
 type fakeChainClient struct {
-	currentEpoch *minertypes.QueryEpochResponse
-	currentErr   error
-	submissions  [][]minertypes.WorkSubmission
-	mu           sync.Mutex
+	currentEpoch      *minertypes.QueryEpochResponse
+	currentErr        error
+	delegatedLicenses []uint64
+	submissions       [][]minertypes.WorkSubmission
+	mu                sync.Mutex
 }
 
 func (f *fakeChainClient) GetOwnerAddress() (sdk.AccAddress, error) {
@@ -59,6 +62,9 @@ func (f *fakeChainClient) GetOwnedLicenses(ctx context.Context, owner string) ([
 }
 
 func (f *fakeChainClient) GetDelegatedLicenses(ctx context.Context, operator string) ([]uint64, error) {
+	if f.delegatedLicenses != nil {
+		return f.delegatedLicenses, nil
+	}
 	return []uint64{1}, nil
 }
 
@@ -196,6 +202,41 @@ func TestProcessEpochJumpsToCurrentEpoch(t *testing.T) {
 		})
 	}
 	assert.Len(t, chainClient.submissions, 1)
+}
+
+func TestProcessEpochSplitsBatchesAtChainLimit(t *testing.T) {
+	priv, err := ecvrf.GenerateKey(bytes.NewReader(make([]byte, 32)))
+	require.NoError(t, err)
+	threshold := make([]byte, 32)
+	for i := range threshold {
+		threshold[i] = 0xff
+	}
+	chainClient := &fakeChainClient{
+		currentEpoch:      &minertypes.QueryEpochResponse{Epoch: 100, Seed: make([]byte, 32), Threshold: threshold},
+		delegatedLicenses: make([]uint64, 501),
+	}
+	for i := range chainClient.delegatedLicenses {
+		chainClient.delegatedLicenses[i] = uint64(i + 1)
+	}
+	manager := &MinerManager{
+		ownerAddr:   sdk.AccAddress([]byte("owner_addr____________")),
+		vrfPrivKey:  priv.Bytes(),
+		chainClient: chainClient,
+		stats:       &MiningStats{LicenseStats: make(map[uint64]*LicenseStats)},
+	}
+	manager.processEpoch(context.Background(), chainClient.currentEpoch)
+
+	require.Len(t, chainClient.submissions, 2)
+	assert.Len(t, chainClient.submissions[0], 500)
+	assert.Len(t, chainClient.submissions[1], 1)
+	seen := make(map[uint64]bool)
+	for _, batch := range chainClient.submissions {
+		for _, submission := range batch {
+			require.False(t, seen[submission.LicenseId], "duplicate license %d", submission.LicenseId)
+			seen[submission.LicenseId] = true
+		}
+	}
+	assert.Len(t, seen, 501)
 }
 
 func TestProcessEpochFallsBackToQueuedEpochWhenCurrentEpochQueryFails(t *testing.T) {

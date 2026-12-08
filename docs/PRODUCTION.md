@@ -58,7 +58,7 @@ CHAIN_ID=ault_10904-1
 
 # Optional
 MINER_API_PORT=8080
-MINER_BATCH_SIZE=1000       # max submissions per batch (<=0 = fallback 1000)
+MINER_BATCH_SIZE=500        # max submissions per batch (capped at 500; <=0 = fallback 500)
 ```
 
 ### 3. Register VRF Key

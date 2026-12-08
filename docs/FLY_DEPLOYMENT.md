@@ -328,7 +328,7 @@ Update your `fly.toml`:
 ```toml
 [env]
   MINER_AUTO_MODE = "false"      # Disable auto mode
-  MINER_BATCH_SIZE = "1000"
+  MINER_BATCH_SIZE = "500"
 
 # Remove the [mounts] section - no volume needed with secrets
 # [mounts]
