@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"strconv"
 	"sync"
@@ -8,14 +9,15 @@ import (
 
 // Environment variable names
 const (
-	EnvOperatorKey = "MINER_OPERATOR_KEY"
-	EnvVRFKey      = "MINER_VRF_KEY"
-	EnvChainGRPC   = "CHAIN_GRPC"
-	EnvChainRPC    = "CHAIN_RPC"
-	EnvChainID     = "CHAIN_ID"
-	EnvAPIPort     = "MINER_API_PORT"
-	EnvBatchSize   = "MINER_BATCH_SIZE"
-	EnvDataDir     = "MINER_DATA_DIR"
+	EnvOperatorKey  = "MINER_OPERATOR_KEY"
+	EnvVRFKey       = "MINER_VRF_KEY"
+	EnvChainGRPC    = "CHAIN_GRPC"
+	EnvChainGRPCTLS = "CHAIN_GRPC_TLS"
+	EnvChainRPC     = "CHAIN_RPC"
+	EnvChainID      = "CHAIN_ID"
+	EnvAPIPort      = "MINER_API_PORT"
+	EnvBatchSize    = "MINER_BATCH_SIZE"
+	EnvDataDir      = "MINER_DATA_DIR"
 )
 
 // Default values
@@ -31,24 +33,37 @@ const (
 // Config holds all miner configuration values
 type Config struct {
 	GRPCEndpoint string
-	RPCEndpoint  string
-	ChainID      string
-	APIPort      string
-	OperatorKey  string
-	VRFKey       string
-	BatchSize    int    // Max submissions per batch (<=0 = fallback 1000)
-	DataDir      string // Data directory for keys
-	AutoMode     bool   // True if no operator/VRF keys set (auto-generate on fly.io)
+	// GRPCRequireTLS forces TLS for every CHAIN_GRPC endpoint (no plaintext fallback)
+	GRPCRequireTLS bool
+	RPCEndpoint    string
+	ChainID        string
+	APIPort        string
+	OperatorKey    string
+	VRFKey         string
+	BatchSize      int    // Max submissions per batch (<=0 = fallback 1000)
+	DataDir        string // Data directory for keys
+	AutoMode       bool   // True if no operator/VRF keys set (auto-generate on fly.io)
 }
 
 var (
 	cfg     *Config
+	cfgErr  error
 	cfgOnce sync.Once
 )
 
 // Load initializes configuration from environment variables.
-func Load() {
+func Load() error {
 	cfgOnce.Do(func() {
+		grpcRequireTLS := false
+		if v := os.Getenv(EnvChainGRPCTLS); v != "" {
+			parsed, err := strconv.ParseBool(v)
+			if err != nil {
+				cfgErr = fmt.Errorf("invalid %s %q: expected true or false", EnvChainGRPCTLS, v)
+				return
+			}
+			grpcRequireTLS = parsed
+		}
+
 		batchSize := DefaultBatchSize
 		if v := os.Getenv(EnvBatchSize); v != "" {
 			if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
@@ -60,21 +75,23 @@ func Load() {
 		vrfKey := os.Getenv(EnvVRFKey)
 
 		cfg = &Config{
-			GRPCEndpoint: getEnvOrDefault(EnvChainGRPC, DefaultGRPCEndpoint),
-			RPCEndpoint:  getEnvOrDefault(EnvChainRPC, DefaultRPCEndpoint),
-			ChainID:      getEnvOrDefault(EnvChainID, DefaultChainID),
-			APIPort:      getEnvOrDefault(EnvAPIPort, DefaultAPIPort),
-			OperatorKey:  operatorKey,
-			VRFKey:       vrfKey,
-			BatchSize:    batchSize,
-			DataDir:      getEnvOrDefault(EnvDataDir, DefaultDataDir),
-			AutoMode:     operatorKey == "" && vrfKey == "",
+			GRPCEndpoint:   getEnvOrDefault(EnvChainGRPC, DefaultGRPCEndpoint),
+			GRPCRequireTLS: grpcRequireTLS,
+			RPCEndpoint:    getEnvOrDefault(EnvChainRPC, DefaultRPCEndpoint),
+			ChainID:        getEnvOrDefault(EnvChainID, DefaultChainID),
+			APIPort:        getEnvOrDefault(EnvAPIPort, DefaultAPIPort),
+			OperatorKey:    operatorKey,
+			VRFKey:         vrfKey,
+			BatchSize:      batchSize,
+			DataDir:        getEnvOrDefault(EnvDataDir, DefaultDataDir),
+			AutoMode:       operatorKey == "" && vrfKey == "",
 		}
 	})
+	return cfgErr
 }
 
 // Get returns the loaded configuration.
-// Panics if Load() was not called first.
+// Panics if Load() was not called successfully first.
 func Get() *Config {
 	if cfg == nil {
 		panic("config.Load() must be called before config.Get()")

@@ -47,6 +47,9 @@ CHAIN_ID=ault_10904-1
 # CHAIN_GRPC=grpc-1.example:9090,grpc-2.example:9090
 # CHAIN_RPC=https://rpc-1.example,https://rpc-2.example
 
+# Require TLS for every gRPC endpoint (no plaintext fallback; default port 443):
+# CHAIN_GRPC_TLS=true
+
 # Network (Mainnet)
 #CHAIN_GRPC=COMING SOON
 #CHAIN_RPC=COMING SOON

@@ -10,7 +10,11 @@ import (
 	accountxtypes "github.com/Ault-Blockchain/ault/v2/x/accountx/types"
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
+	"github.com/cosmos/cosmos-sdk/codec"
+	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	"github.com/cosmos/cosmos-sdk/types/query"
+
+	"github.com/Ault-Blockchain/ault-miner-node/internal/config"
 )
 
 // feeFreeGasLimitsTTL is how long the cached fee-free gas limits stay fresh.
@@ -93,6 +97,36 @@ func queryEpoch(ctx context.Context, queryClient minertypes.QueryClient) (*miner
 		return nil, fmt.Errorf("invalid epoch seed length: got %d, want %d", len(resp.Seed), epochSeedLen)
 	}
 	return resp, nil
+}
+
+// CheckGRPCEpoch returns the current epoch from the first configured gRPC
+// endpoint that answers, using the same transport rules as the chain client.
+// It opens short-lived connections and is intended for health checks.
+func CheckGRPCEpoch(ctx context.Context, perTry time.Duration) (uint64, error) {
+	cfg := config.Get()
+	endpoints, err := parseGRPCEndpoints(cfg.GRPCEndpoint, cfg.GRPCRequireTLS)
+	if err != nil {
+		return 0, err
+	}
+	protoCodec := codec.NewProtoCodec(codectypes.NewInterfaceRegistry())
+	var lastErr error
+	for _, endpoint := range endpoints {
+		conn, err := newGRPCConn(endpoint, protoCodec)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		qctx, cancel := context.WithTimeout(ctx, perTry)
+		resp, err := queryEpoch(qctx, minertypes.NewQueryClient(conn))
+		cancel()
+		_ = conn.Close()
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return resp.Epoch, nil
+	}
+	return 0, lastErr
 }
 
 // GetCurrentEpoch queries the current epoch from chain

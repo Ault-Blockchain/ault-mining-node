@@ -59,7 +59,7 @@ func NewChainClient() (*ChainClient, error) {
 // NewChainClientWithKey creates a chain client using an explicit operator key (for auto mode)
 func NewChainClientWithKey(operatorKeyHex string) (*ChainClient, error) {
 	cfg := config.Get()
-	grpcEndpoints, err := parseGRPCEndpoints(cfg.GRPCEndpoint)
+	grpcEndpoints, err := parseGRPCEndpoints(cfg.GRPCEndpoint, cfg.GRPCRequireTLS)
 	if err != nil {
 		return nil, err
 	}
@@ -372,17 +372,17 @@ type grpcEndpointConfig struct {
 	serverName string
 }
 
-func newGRPCConn(endpoint grpcEndpointConfig, protoCodec *codec.ProtoCodec) (*grpc.ClientConn, error) {
-	var transportCreds credentials.TransportCredentials
-	if endpoint.useTLS {
-		transportCreds = credentials.NewTLS(&tls.Config{ServerName: endpoint.serverName})
-	} else {
-		transportCreds = insecure.NewCredentials()
+func (e grpcEndpointConfig) transportCredentials() credentials.TransportCredentials {
+	if e.useTLS {
+		return credentials.NewTLS(&tls.Config{ServerName: e.serverName})
 	}
+	return insecure.NewCredentials()
+}
 
+func newGRPCConn(endpoint grpcEndpointConfig, protoCodec *codec.ProtoCodec) (*grpc.ClientConn, error) {
 	return grpc.NewClient(
 		endpoint.endpoint,
-		grpc.WithTransportCredentials(transportCreds),
+		grpc.WithTransportCredentials(endpoint.transportCredentials()),
 		grpc.WithDefaultCallOptions(
 			grpc.ForceCodec(protoCodec.GRPCCodec()),
 			grpc.MaxCallRecvMsgSize(10*1024*1024),
@@ -480,11 +480,13 @@ func isOutOfGas(raw string) bool {
 	return strings.Contains(s, "out of gas") || strings.Contains(s, "insufficient gas")
 }
 
-func parseGRPCEndpoints(raw string) ([]grpcEndpointConfig, error) {
+// parseGRPCEndpoints parses the comma-separated CHAIN_GRPC list. With requireTLS,
+// every endpoint uses TLS and plaintext schemes are rejected.
+func parseGRPCEndpoints(raw string, requireTLS bool) ([]grpcEndpointConfig, error) {
 	parts := splitEndpointList(raw)
 	endpoints := make([]grpcEndpointConfig, 0, len(parts))
 	for _, part := range parts {
-		endpoint, useTLS, serverName, err := normalizeGRPCEndpoint(part)
+		endpoint, useTLS, serverName, err := normalizeGRPCEndpoint(part, requireTLS)
 		if err != nil {
 			return nil, err
 		}
@@ -525,7 +527,7 @@ func splitEndpointList(raw string) []string {
 }
 
 // normalizeGRPCEndpoint parses a CHAIN_GRPC entry and returns host:port plus TLS hints.
-func normalizeGRPCEndpoint(raw string) (endpoint string, useTLS bool, serverName string, err error) {
+func normalizeGRPCEndpoint(raw string, requireTLS bool) (endpoint string, useTLS bool, serverName string, err error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", false, "", fmt.Errorf("gRPC endpoint is empty")
@@ -544,6 +546,9 @@ func normalizeGRPCEndpoint(raw string) (endpoint string, useTLS bool, serverName
 			useTLS = false
 		default:
 			return "", false, "", fmt.Errorf("unsupported CHAIN_GRPC scheme: %s", u.Scheme)
+		}
+		if requireTLS && !useTLS {
+			return "", false, "", fmt.Errorf("CHAIN_GRPC endpoint %s uses a plaintext scheme but %s=true", raw, config.EnvChainGRPCTLS)
 		}
 
 		host := u.Host
@@ -570,14 +575,18 @@ func normalizeGRPCEndpoint(raw string) (endpoint string, useTLS bool, serverName
 
 	endpoint = raw
 	if !strings.Contains(endpoint, ":") {
-		endpoint = endpoint + ":9090"
+		if requireTLS {
+			endpoint = endpoint + ":443"
+		} else {
+			endpoint = endpoint + ":9090"
+		}
 	}
 	serverName = endpoint
 	if h, _, err := net.SplitHostPort(endpoint); err == nil {
 		serverName = h
 	}
 	// Infer TLS for port 443 when no scheme is provided
-	if strings.HasSuffix(endpoint, ":443") {
+	if requireTLS || strings.HasSuffix(endpoint, ":443") {
 		return endpoint, true, serverName, nil
 	}
 	return endpoint, false, serverName, nil
