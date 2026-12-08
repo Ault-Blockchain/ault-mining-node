@@ -68,6 +68,9 @@ func (c *ChainClient) BatchSubmitWork(ctx context.Context, workResults []minerty
 
 // SetOwnerVRFKey sets the VRF key for the owner
 func (c *ChainClient) SetOwnerVRFKey(ctx context.Context, vrfPubkey []byte, nonce uint64, autoPoP bool) error {
+	if err := c.EnsureAccountOpened(ctx); err != nil {
+		return err
+	}
 	fromAddr, err := c.GetOwnerAddress()
 	if err != nil {
 		return err

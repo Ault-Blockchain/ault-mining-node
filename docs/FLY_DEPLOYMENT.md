@@ -65,7 +65,23 @@ VRF public key: deadbeef...
 
 Copy the operator address for the next step.
 
-### Step 4: Delegate Licenses
+### Step 4: Open the Operator Account
+
+Use a funded wallet on your local machine to open the auto-generated operator address from the logs. The payer can be different from the operator, so the operator key stays on Fly.io. Query `accountx params` for the network's `allowed_fees`, then send:
+
+```bash
+aultd q accountx params --node https://test-rpc.cloud.aultblockchain.xyz
+aultd tx accountx open-account <operator-address> <fee-denom> \
+  --from <funded-wallet> --chain-id ault_10904-1 \
+  --node https://test-rpc.cloud.aultblockchain.xyz \
+  --gas auto --gas-adjustment 1.3 --gas-prices 10000000aault
+aultd q accountx is-opened <operator-address> \
+  --node https://test-rpc.cloud.aultblockchain.xyz
+```
+
+Fund the payer for the opening fee and transaction gas. Wait for confirmation. The miner never opens accounts automatically; if delegation arrives first, it logs instructions and retries until the account is opened.
+
+### Step 5: Delegate Licenses
 
 From your **main wallet**, delegate your mining licenses to the operator:
 
@@ -82,7 +98,7 @@ aultd tx miner delegate-mining <operator-address> <license-id-1> <license-id-2> 
   --gas 200000 --gas-prices 10000000aault -y
 ```
 
-### Step 5: Watch Mining Start
+### Step 6: Watch Mining Start
 
 Once licenses are delegated:
 
@@ -249,7 +265,7 @@ fly secrets set \
 fly deploy
 ```
 
-In manual mode, you must register the VRF key yourself before mining works:
+In manual mode, open the operator account as described above, then register the VRF key yourself before mining works:
 
 ```bash
 export MINER_OPERATOR_KEY="<key>"

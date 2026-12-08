@@ -34,15 +34,30 @@ export MINER_OPERATOR_KEY="<your-account-private-key-hex>"
 export MINER_VRF_KEY="<generated-vrf-private-key-hex>"
 export CHAIN_GRPC="localhost:9090"
 export CHAIN_RPC="tcp://localhost:26657"
+export CHAIN_ID="<your-chain-id>"
 ```
 
-### 4. Register VRF Key
+### 4. Open the Operator Account
+
+Before registering a VRF key or mining, the operator account must be opened for fee-free transactions. Funding it alone does not open it. Use `aultd` with a funded wallet; that wallet can pay to open the separate operator account:
+
+```bash
+aultd q accountx params --node "$CHAIN_RPC"
+aultd tx accountx open-account <operator-address> <fee-denom> \
+  --from <funded-wallet> --chain-id "$CHAIN_ID" --node "$CHAIN_RPC" \
+  --gas auto --gas-adjustment 1.3 --gas-prices 10000000aault
+aultd q accountx is-opened <operator-address> --node "$CHAIN_RPC"
+```
+
+Choose `fee-denom` from `allowed_fees` in the queried parameters and fund the payer for both the opening fee and transaction gas. Wait for confirmation before continuing. The miner checks the open flag and prints instructions; it does not spend funds to open accounts automatically.
+
+### 5. Register VRF Key
 
 ```bash
 ./aultmined set-key
 ```
 
-### 5. Start Mining
+### 6. Start Mining
 
 ```bash
 ./aultmined mine --yes

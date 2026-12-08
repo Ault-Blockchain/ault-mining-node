@@ -47,13 +47,25 @@ $env:CHAIN_RPC = "https://test-rpc.cloud.aultblockchain.xyz"
 $env:CHAIN_ID = "ault_10904-1"
 ```
 
-### 5. Register VRF Key
+### 5. Open the Operator Account
+
+From a funded wallet, use `aultd` to open the operator address before `set-key`. Query the opening fee and permitted denom on the selected network:
+
+```powershell
+aultd q accountx params --node $env:CHAIN_RPC
+aultd tx accountx open-account <operator-address> <fee-denom> --from <funded-wallet> --chain-id $env:CHAIN_ID --node $env:CHAIN_RPC --gas auto --gas-adjustment 1.3 --gas-prices 10000000aault
+aultd q accountx is-opened <operator-address> --node $env:CHAIN_RPC
+```
+
+The payer needs the configured opening fee plus transaction gas. Wait for confirmation. Funding the operator alone does not open it; the miner prints instructions without opening it automatically.
+
+### 6. Register VRF Key
 
 ```powershell
 .\aultmined-windows-amd64.exe set-key
 ```
 
-### 6. Start Mining
+### 7. Start Mining
 
 ```powershell
 .\aultmined-windows-amd64.exe mine --yes

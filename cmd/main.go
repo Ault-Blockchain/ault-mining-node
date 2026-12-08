@@ -400,6 +400,11 @@ func mineCmd() *cobra.Command {
 					}
 
 					log.Printf("Found %d delegated license(s)!", len(licenses))
+					if err := chainClient.EnsureAccountOpened(ctx); err != nil {
+						log.Printf("Operator account is not ready (will retry): %v", err)
+						time.Sleep(30 * time.Second)
+						continue
+					}
 
 					// Check if VRF already registered and matches local key
 					if !vrfRegistered {
@@ -466,6 +471,9 @@ func mineCmd() *cobra.Command {
 			}
 
 			// NORMAL MODE: Original flow
+			if err := chainClient.EnsureAccountOpened(ctx); err != nil {
+				return err
+			}
 			log.Println("Initializing Ault Miner...")
 			manager, err := mining.NewMinerManager(chainClient)
 			if err != nil {

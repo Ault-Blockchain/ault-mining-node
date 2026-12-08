@@ -61,7 +61,11 @@ MINER_API_PORT=8080
 MINER_BATCH_SIZE=500        # max submissions per batch (capped at 500; <=0 = fallback 500)
 ```
 
-### 3. Register VRF Key
+### 3. Open the Operator Account
+
+Open the separate operator account using a funded wallet before registering its VRF key. Funding alone does not set the open flag. Follow [Open the Operator Account](../README.md#4-open-the-operator-account) to query the network fee, send `accountx open-account`, and verify confirmation. The miner only checks this state and prints instructions; it does not pay the opening fee automatically.
+
+### 4. Register VRF Key
 
 Submit VRF public key to chain. Required before mining - chain verifies proofs against this key. Delegate licenses to the separate operator wallet before registering its VRF key. Self-mining with the license owner key is not supported.
 
@@ -69,7 +73,7 @@ Submit VRF public key to chain. Required before mining - chain verifies proofs a
 aultmined set-key
 ```
 
-### 4. Start Mining
+### 5. Start Mining
 
 Begin continuous mining. Auto-detects licenses delegated to the operator.
 

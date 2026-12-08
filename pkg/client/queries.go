@@ -18,6 +18,23 @@ import (
 // them up automatically without hammering the query on every tx.
 const feeFreeGasLimitsTTL = 30 * time.Second
 
+// EnsureAccountOpened checks the operator's prerequisite for fee-free mining.
+func (c *ChainClient) EnsureAccountOpened(ctx context.Context) error {
+	resp, err := queryWithEndpointRotation(ctx, c, func() (*accountxtypes.QueryIsOpenedResponse, error) {
+		return c.accountxClient.IsOpened(ctx, &accountxtypes.QueryIsOpenedRequest{Address: c.address.String()})
+	})
+	if err != nil {
+		return fmt.Errorf("failed to check whether operator account is opened: %w", err)
+	}
+	if resp == nil {
+		return fmt.Errorf("empty operator account open-state response")
+	}
+	if !resp.Opened {
+		return fmt.Errorf("operator account is not opened for fee-free transactions: run aultd tx accountx open-account %s <fee-denom> --from <funded-wallet> --chain-id %s --node <rpc-endpoint>; query accountx params for the opening fee", c.address.String(), c.chainID)
+	}
+	return nil
+}
+
 // queryWithEndpointRotation retries fn on the current gRPC endpoint and
 // rotates to the next endpoint when all retries fail.
 func queryWithEndpointRotation[T any](ctx context.Context, c *ChainClient, fn func() (T, error)) (T, error) {
