@@ -4,8 +4,9 @@
 //
 //	-ldflags "-X github.com/Ault-Blockchain/ault-miner-node/internal/version.Version=v1.2.3 ..."
 //
-// When built without ldflags (e.g. `go install`), the values fall back to the
-// Go VCS build stamps embedded by the toolchain.
+// When built without ldflags (e.g. `go install`), Version and Commit fall back
+// to the Go build info. Date stays empty: vcs.time is the commit time, not the
+// build time.
 package version
 
 import (
@@ -39,10 +40,6 @@ func init() {
 		case "vcs.revision":
 			if Commit == "" {
 				Commit = s.Value
-			}
-		case "vcs.time":
-			if Date == "" {
-				Date = s.Value
 			}
 		case "vcs.modified":
 			dirty = s.Value == "true"
