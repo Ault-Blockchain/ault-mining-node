@@ -11,11 +11,14 @@ import (
 
 type Server struct {
 	app *fiber.App
+
+	health healthChecker
 }
 
 func New() *Server {
 	return &Server{
-		app: fiber.New(fiber.Config{DisableStartupMessage: true}),
+		app:    fiber.New(fiber.Config{DisableStartupMessage: true}),
+		health: healthChecker{check: checkRpc, ttl: healthCacheTTL},
 	}
 }
 
@@ -27,7 +30,7 @@ func (s *Server) mountRoutes() {
 
 	// Health check (chain status)
 	s.app.Get("/health", func(c *fiber.Ctx) error {
-		cr := checkRpc(c.Context())
+		cr := s.health.get()
 		ok := cr.OK
 		out := fiber.Map{"ok": ok, "chain": cr.OK}
 		if cr.Epoch > 0 {
