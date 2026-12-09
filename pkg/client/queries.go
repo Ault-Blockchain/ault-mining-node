@@ -279,99 +279,51 @@ func (c *ChainClient) GetOwnerKeyInfo(ctx context.Context, ownerAddr string) (*m
 	return resp, nil
 }
 
-// GetOwnedLicenses queries all license IDs owned by an address (parallel with concurrency limit)
-func (c *ChainClient) GetOwnedLicenses(ctx context.Context, ownerAddr string) ([]uint64, error) {
-	// First get the balance to know how many licenses to query
-	balanceResp, err := queryWithEndpointRotation(ctx, c, func() (*licensetypes.QueryBalanceResponse, error) {
-		return c.licenseClient.BalanceOf(ctx, &licensetypes.QueryBalanceRequest{Owner: ownerAddr})
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to query license balance: %w", err)
-	}
-
-	if balanceResp.Balance == 0 {
-		return []uint64{}, nil
-	}
-
-	// Query license IDs in parallel (max 10 concurrent)
-	type result struct {
-		index uint64
-		id    uint64
-		err   error
-	}
-
-	const maxConcurrency = 10
-	sem := make(chan struct{}, maxConcurrency)
-	resultsChan := make(chan result, balanceResp.Balance)
-
-	var wg sync.WaitGroup
-	for i := uint64(0); i < balanceResp.Balance; i++ {
-		wg.Add(1)
-		go func(idx uint64) {
-			defer wg.Done()
-			sem <- struct{}{}        // Acquire
-			defer func() { <-sem }() // Release
-
-			tokenResp, err := c.licenseClient.TokenOfOwnerByIndex(ctx, &licensetypes.QueryTokenByOwnerIndexRequest{
-				Owner: ownerAddr,
-				Index: idx,
-			})
-			if err != nil {
-				resultsChan <- result{index: idx, err: err}
-				return
-			}
-			resultsChan <- result{index: idx, id: tokenResp.Id}
-		}(i)
-	}
-
-	// Close results channel when all goroutines complete
-	go func() {
-		wg.Wait()
-		close(resultsChan)
-	}()
-
-	// Collect results
-	licenses := make([]uint64, 0, balanceResp.Balance)
-	var failedIndices []uint64
-	for r := range resultsChan {
-		if r.err != nil {
-			failedIndices = append(failedIndices, r.index)
-			continue
-		}
-		licenses = append(licenses, r.id)
-	}
-
-	if len(failedIndices) > 0 {
-		fmt.Printf("      ⚠️  Warning: Failed to query %d licenses at indices: %v\n", len(failedIndices), failedIndices)
-	}
-
-	return licenses, nil
-}
-
 // GetMiningLicenses selects owned or delegated licenses for the requested mining mode.
 func (c *ChainClient) GetMiningLicenses(ctx context.Context, minerAddr string, selfMining bool) ([]uint64, error) {
-	if !selfMining {
-		return c.GetDelegatedLicenses(ctx, minerAddr)
+	if selfMining {
+		return c.GetSelfMiningLicenses(ctx, minerAddr)
 	}
-	owned, err := c.GetOwnedLicenses(ctx, minerAddr)
-	if err != nil {
-		return nil, err
-	}
+	return c.GetDelegatedLicenses(ctx, minerAddr)
+}
 
-	licenses := make([]uint64, 0, len(owned))
-	seen := make(map[uint64]bool, len(owned))
+// GetSelfMiningLicenses returns active owned licenses that are not delegated away.
+func (c *ChainClient) GetSelfMiningLicenses(ctx context.Context, ownerAddr string) ([]uint64, error) {
+	seen := make(map[uint64]bool)
 	var candidates []uint64
-	for _, id := range owned {
-		if !seen[id] {
-			candidates = append(candidates, id)
-			seen[id] = true
+	var nextKey []byte
+	for {
+		resp, err := queryWithEndpointRotation(ctx, c, func() (*licensetypes.QueryLicensesByOwnerResponse, error) {
+			return c.licenseClient.LicensesByOwner(ctx, &licensetypes.QueryLicensesByOwnerRequest{
+				Owner:      ownerAddr,
+				Pagination: &query.PageRequest{Key: nextKey, Limit: 100},
+			})
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to query owned licenses: %w", err)
 		}
+		if resp == nil {
+			return nil, fmt.Errorf("empty owned licenses response")
+		}
+		for _, license := range resp.Licenses {
+			if license == nil {
+				return nil, fmt.Errorf("empty license response in owned page")
+			}
+			// Revoked licenses remain owned and would invalidate the whole submission batch.
+			if license.Status == licensetypes.LICENSE_STATUS_ACTIVE && !seen[license.Id] {
+				candidates = append(candidates, license.Id)
+				seen[license.Id] = true
+			}
+		}
+		if resp.Pagination == nil || len(resp.Pagination.NextKey) == 0 {
+			break
+		}
+		nextKey = resp.Pagination.NextKey
 	}
 
 	eligible, err := queryWithEndpointRotation(ctx, c, func() ([]bool, error) {
 		c.endpointMu.RLock()
 		queryClient := c.queryClient
-		licenseClient := c.licenseClient
 		c.endpointMu.RUnlock()
 		eligible := make([]bool, len(candidates))
 		errs := make([]error, len(candidates))
@@ -388,19 +340,6 @@ func (c *ChainClient) GetMiningLicenses(ctx context.Context, minerAddr string, s
 					return
 				}
 				defer func() { <-sem }()
-				// Revoked licenses remain owned and would invalidate the whole submission batch.
-				licenseResp, err := licenseClient.License(ctx, &licensetypes.QueryLicenseRequest{Id: id})
-				if err != nil {
-					errs[i] = err
-					return
-				}
-				if licenseResp == nil || licenseResp.License == nil {
-					errs[i] = fmt.Errorf("empty license response")
-					return
-				}
-				if licenseResp.License.Status != licensetypes.LICENSE_STATUS_ACTIVE {
-					return
-				}
 				resp, err := queryClient.LicenseDelegation(ctx, &minertypes.QueryLicenseDelegationRequest{LicenseId: id})
 				if err == nil && resp == nil {
 					err = fmt.Errorf("empty license delegation response")
@@ -420,6 +359,7 @@ func (c *ChainClient) GetMiningLicenses(ctx context.Context, minerAddr string, s
 	if err != nil {
 		return nil, err
 	}
+	licenses := make([]uint64, 0, len(candidates))
 	for i, id := range candidates {
 		if eligible[i] {
 			licenses = append(licenses, id)

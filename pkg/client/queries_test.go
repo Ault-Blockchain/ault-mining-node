@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -13,42 +14,43 @@ import (
 
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
+	"github.com/cosmos/cosmos-sdk/types/query"
 )
 
 type ownedLicensesQueryStub struct {
 	licensetypes.QueryClient
-	owned      []uint64
-	err        error
-	licenses   map[uint64]*licensetypes.QueryLicenseResponse
-	licenseErr error
+	pages     []*licensetypes.QueryLicensesByOwnerResponse
+	err       error
+	errorPage int
+	next      int
+	pageKeys  [][]byte
 }
 
-func (q ownedLicensesQueryStub) BalanceOf(_ context.Context, req *licensetypes.QueryBalanceRequest, _ ...grpc.CallOption) (*licensetypes.QueryBalanceResponse, error) {
-	if req.Owner != "miner" {
-		return nil, errors.New("unexpected owner")
-	}
-	return &licensetypes.QueryBalanceResponse{Balance: uint64(len(q.owned))}, q.err
+func (q *ownedLicensesQueryStub) BalanceOf(context.Context, *licensetypes.QueryBalanceRequest, ...grpc.CallOption) (*licensetypes.QueryBalanceResponse, error) {
+	return nil, errors.New("self-mining must use paginated ownership queries")
 }
 
-func (q ownedLicensesQueryStub) TokenOfOwnerByIndex(_ context.Context, req *licensetypes.QueryTokenByOwnerIndexRequest, _ ...grpc.CallOption) (*licensetypes.QueryTokenByOwnerIndexResponse, error) {
-	if req.Owner != "miner" || req.Index >= uint64(len(q.owned)) {
-		return nil, errors.New("unexpected owner or index")
+func (q *ownedLicensesQueryStub) LicensesByOwner(_ context.Context, req *licensetypes.QueryLicensesByOwnerRequest, _ ...grpc.CallOption) (*licensetypes.QueryLicensesByOwnerResponse, error) {
+	if req.Owner != "miner" || req.Pagination == nil || req.Pagination.Limit != 100 {
+		return nil, errors.New("unexpected owner or pagination limit")
 	}
-	return &licensetypes.QueryTokenByOwnerIndexResponse{Id: q.owned[req.Index]}, nil
-}
-
-func (q ownedLicensesQueryStub) License(_ context.Context, req *licensetypes.QueryLicenseRequest, _ ...grpc.CallOption) (*licensetypes.QueryLicenseResponse, error) {
-	if response, ok := q.licenses[req.Id]; ok {
-		return response, q.licenseErr
+	var wantKey []byte
+	if q.next > 0 && q.pages[q.next-1] != nil && q.pages[q.next-1].Pagination != nil {
+		wantKey = q.pages[q.next-1].Pagination.NextKey
 	}
-	for _, id := range q.owned {
-		if req.Id == id {
-			return &licensetypes.QueryLicenseResponse{License: &licensetypes.License{
-				Id: id, Owner: "miner", Status: licensetypes.LICENSE_STATUS_ACTIVE,
-			}}, q.licenseErr
-		}
+	if !bytes.Equal(req.Pagination.Key, wantKey) {
+		return nil, errors.New("unexpected ownership page key")
 	}
-	return nil, errors.New("unexpected license ID")
+	q.pageKeys = append(q.pageKeys, append([]byte(nil), req.Pagination.Key...))
+	if q.err != nil && q.next == q.errorPage {
+		return nil, q.err
+	}
+	if q.next >= len(q.pages) {
+		return nil, errors.New("unexpected ownership page query")
+	}
+	response := q.pages[q.next]
+	q.next++
+	return response, nil
 }
 
 type miningLicensesQueryStub struct {
@@ -78,10 +80,12 @@ func TestGetMiningLicenses(t *testing.T) {
 		name             string
 		selfMining       bool
 		owned, delegated []uint64
-		licenses         map[uint64]*licensetypes.QueryLicenseResponse
+		licenses         map[uint64]*licensetypes.License
+		pages            []*licensetypes.QueryLicensesByOwnerResponse
+		pageKeys         [][]byte
+		errorPage        int
 		delegations      map[uint64]*minertypes.QueryLicenseDelegationResponse
 		ownedErr         error
-		licenseErr       error
 		delegatedErr     error
 		delegationErr    error
 		want             []uint64
@@ -92,13 +96,31 @@ func TestGetMiningLicenses(t *testing.T) {
 		{name: "self mining excludes delegated licenses", selfMining: true, owned: []uint64{1, 2}, delegated: []uint64{3}, want: []uint64{1, 2}},
 		{name: "operator mining excludes owned licenses", owned: []uint64{1, 2}, delegated: []uint64{3}, want: []uint64{3}},
 		{name: "duplicate owned IDs", selfMining: true, owned: []uint64{1, 1, 2}, want: []uint64{1, 2}},
-		{name: "revoked license excluded from active batch", selfMining: true, owned: []uint64{1, 2}, licenses: map[uint64]*licensetypes.QueryLicenseResponse{
-			2: {License: &licensetypes.License{Id: 2, Owner: "miner", Status: licensetypes.LICENSE_STATUS_REVOKED}},
+		{name: "paginated ownership", selfMining: true, pages: []*licensetypes.QueryLicensesByOwnerResponse{
+			{Licenses: []*licensetypes.License{
+				{Id: 1, Owner: "miner", Status: licensetypes.LICENSE_STATUS_ACTIVE},
+				{Id: 2, Owner: "miner", Status: licensetypes.LICENSE_STATUS_REVOKED},
+			}, Pagination: &query.PageResponse{NextKey: []byte{1}}},
+			{Licenses: []*licensetypes.License{
+				{Id: 1, Owner: "miner", Status: licensetypes.LICENSE_STATUS_ACTIVE},
+				{Id: 3, Owner: "miner", Status: licensetypes.LICENSE_STATUS_ACTIVE},
+			}, Pagination: &query.PageResponse{}},
+		}, pageKeys: [][]byte{nil, {1}}, want: []uint64{1, 3}},
+		{name: "empty page with continuation", selfMining: true, pages: []*licensetypes.QueryLicensesByOwnerResponse{
+			{Pagination: &query.PageResponse{NextKey: []byte{1}}},
+			{Licenses: []*licensetypes.License{{Id: 1, Owner: "miner", Status: licensetypes.LICENSE_STATUS_ACTIVE}}},
+		}, pageKeys: [][]byte{nil, {1}}, want: []uint64{1}},
+		{name: "later ownership page failure", selfMining: true, pages: []*licensetypes.QueryLicensesByOwnerResponse{
+			{Licenses: []*licensetypes.License{{Id: 1, Owner: "miner", Status: licensetypes.LICENSE_STATUS_ACTIVE}}, Pagination: &query.PageResponse{NextKey: []byte{1}}},
+		}, errorPage: 1, ownedErr: errors.New("next ownership page unavailable"), wantErr: "next ownership page unavailable"},
+		{name: "nil ownership response", selfMining: true, pages: []*licensetypes.QueryLicensesByOwnerResponse{nil}, wantErr: "empty owned licenses response"},
+		{name: "revoked license excluded from active batch", selfMining: true, owned: []uint64{1, 2}, licenses: map[uint64]*licensetypes.License{
+			2: {Id: 2, Owner: "miner", Status: licensetypes.LICENSE_STATUS_REVOKED},
 		}, want: []uint64{1}},
-		{name: "all inactive licenses excluded", selfMining: true, owned: []uint64{1, 2, 3}, licenses: map[uint64]*licensetypes.QueryLicenseResponse{
-			1: {License: &licensetypes.License{Id: 1, Owner: "miner", Status: licensetypes.LICENSE_STATUS_REVOKED}},
-			2: {License: &licensetypes.License{Id: 2, Owner: "miner", Status: licensetypes.LICENSE_STATUS_BURNED}},
-			3: {License: &licensetypes.License{Id: 3, Owner: "miner", Status: licensetypes.LICENSE_STATUS_UNSPECIFIED}},
+		{name: "all inactive licenses excluded", selfMining: true, owned: []uint64{1, 2, 3}, licenses: map[uint64]*licensetypes.License{
+			1: {Id: 1, Owner: "miner", Status: licensetypes.LICENSE_STATUS_REVOKED},
+			2: {Id: 2, Owner: "miner", Status: licensetypes.LICENSE_STATUS_BURNED},
+			3: {Id: 3, Owner: "miner", Status: licensetypes.LICENSE_STATUS_UNSPECIFIED},
 		}, delegationErr: errors.New("inactive licenses must not require a delegation query")},
 		{name: "owned license delegated away", selfMining: true, owned: []uint64{1, 2}, delegations: map[uint64]*minertypes.QueryLicenseDelegationResponse{
 			2: {IsDelegated: true, Delegation: &minertypes.MiningDelegation{LicenseId: 2, Operator: "other-operator"}},
@@ -108,18 +130,29 @@ func TestGetMiningLicenses(t *testing.T) {
 		{name: "operator mining ignores ownership query failure", delegated: []uint64{3}, ownedErr: errors.New("ownership unavailable"), want: []uint64{3}},
 		{name: "self mining ignores delegated query failure", selfMining: true, owned: []uint64{1}, delegatedErr: errors.New("delegations unavailable"), want: []uint64{1}},
 		{name: "owned query failure", selfMining: true, ownedErr: errors.New("ownership unavailable"), wantErr: "ownership unavailable"},
-		{name: "license status query failure", selfMining: true, owned: []uint64{1}, licenseErr: errors.New("license status unavailable"), wantErr: "license status unavailable"},
-		{name: "empty license response", selfMining: true, owned: []uint64{1}, licenses: map[uint64]*licensetypes.QueryLicenseResponse{1: nil}, wantErr: "empty license response"},
-		{name: "missing license in response", selfMining: true, owned: []uint64{1}, licenses: map[uint64]*licensetypes.QueryLicenseResponse{1: {}}, wantErr: "empty license response"},
+		{name: "nil license in owned page", selfMining: true, owned: []uint64{1}, licenses: map[uint64]*licensetypes.License{1: nil}, wantErr: "empty license response"},
 		{name: "delegated query failure", delegatedErr: errors.New("delegations unavailable"), wantErr: "delegations unavailable"},
 		{name: "delegation query failure", selfMining: true, owned: []uint64{1}, delegationErr: errors.New("license delegation unavailable"), wantErr: "license delegation unavailable"},
 		{name: "empty delegation response", selfMining: true, owned: []uint64{1}, delegations: map[uint64]*minertypes.QueryLicenseDelegationResponse{1: nil}, wantErr: "empty license delegation response"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				pages := tc.pages
+				if pages == nil {
+					page := &licensetypes.QueryLicensesByOwnerResponse{}
+					for _, id := range tc.owned {
+						license := &licensetypes.License{Id: id, Owner: "miner", Status: licensetypes.LICENSE_STATUS_ACTIVE}
+						if response, ok := tc.licenses[id]; ok {
+							license = response
+						}
+						page.Licenses = append(page.Licenses, license)
+					}
+					pages = []*licensetypes.QueryLicensesByOwnerResponse{page}
+				}
+				ownedQuery := &ownedLicensesQueryStub{pages: pages, err: tc.ownedErr, errorPage: tc.errorPage}
 				c := &ChainClient{
 					grpcEndpoints: []grpcEndpointConfig{{}},
-					licenseClient: ownedLicensesQueryStub{owned: tc.owned, err: tc.ownedErr, licenses: tc.licenses, licenseErr: tc.licenseErr},
+					licenseClient: ownedQuery,
 					queryClient: miningLicensesQueryStub{
 						delegated: tc.delegated, delegatedErr: tc.delegatedErr,
 						delegations: tc.delegations, delegationError: tc.delegationErr,
@@ -128,10 +161,16 @@ func TestGetMiningLicenses(t *testing.T) {
 				licenses, err := c.GetMiningLicenses(context.Background(), "miner", tc.selfMining)
 				if tc.wantErr != "" {
 					require.ErrorContains(t, err, tc.wantErr)
+					require.Nil(t, licenses)
 					return
 				}
 				require.NoError(t, err)
 				require.ElementsMatch(t, tc.want, licenses)
+				wantKeys := tc.pageKeys
+				if tc.selfMining && wantKeys == nil {
+					wantKeys = [][]byte{nil}
+				}
+				require.Equal(t, wantKeys, ownedQuery.pageKeys)
 			})
 		})
 	}
