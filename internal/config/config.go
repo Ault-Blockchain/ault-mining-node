@@ -5,6 +5,8 @@ import (
 	"os"
 	"strconv"
 	"sync"
+
+	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
 
 // Environment variable names
@@ -26,7 +28,7 @@ const (
 	DefaultRPCEndpoint  = "tcp://localhost:26657"
 	DefaultChainID      = "ault_20904-1"
 	DefaultAPIPort      = "8080"
-	DefaultBatchSize    = 1000   // Max submissions per batch (<=0 = fallback 1000)
+	DefaultBatchSize    = minertypes.MaxBatchSubmissions
 	DefaultDataDir      = "data" // Data directory for keys
 )
 
@@ -39,7 +41,7 @@ type Config struct {
 	APIPort        string
 	OperatorKey    string
 	VRFKey         string
-	BatchSize      int    // Max submissions per batch (<=0 = fallback 1000)
+	BatchSize      int    // Max submissions per batch, bounded by the chain limit
 	DataDir        string // Data directory for keys
 	AutoMode       bool   // True if no operator/VRF keys set (auto-generate on fly.io)
 }
@@ -66,7 +68,7 @@ func Load() error {
 		batchSize := DefaultBatchSize
 		if v := os.Getenv(EnvBatchSize); v != "" {
 			if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
-				batchSize = parsed
+				batchSize = min(parsed, minertypes.MaxBatchSubmissions)
 			}
 		}
 

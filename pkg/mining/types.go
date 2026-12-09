@@ -14,6 +14,7 @@ type MinerManager struct {
 	vrfPrivKey  []byte // ecvrf private key bytes
 	vrfPubKey   []byte // ecvrf public key bytes (32 bytes)
 	licenses    []uint64
+	selfMining  bool
 	chainClient ChainClient
 	stats       *MiningStats
 }
@@ -24,8 +25,7 @@ type ChainClient interface {
 	GetOwnerAddress() (sdk.AccAddress, error)
 	GetOwnerKeyInfo(ctx context.Context, owner string) (*minertypes.QueryOwnerKeyResponse, error)
 	GetLicenseMinerInfo(ctx context.Context, licenseID uint64) (*minertypes.QueryLicenseMinerInfoResponse, error)
-	GetOwnedLicenses(ctx context.Context, owner string) ([]uint64, error)
-	GetDelegatedLicenses(ctx context.Context, operator string) ([]uint64, error)
+	GetMiningLicenses(ctx context.Context, miner string, selfMining bool) ([]uint64, error)
 	MonitorEpochs(ctx context.Context, epochChan chan<- *minertypes.QueryEpochResponse) error
 	GetParams(ctx context.Context) (*minertypes.Params, error)
 	BatchSubmitWork(ctx context.Context, workResults []minertypes.WorkSubmission) (string, error)

@@ -10,13 +10,49 @@ import (
 	accountxtypes "github.com/Ault-Blockchain/ault/v2/x/accountx/types"
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
+	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/types/query"
+	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 )
 
 // feeFreeGasLimitsTTL is how long the cached fee-free gas limits stay fresh.
 // The values only change on chain upgrades, so a short TTL is plenty to pick
 // them up automatically without hammering the query on every tx.
 const feeFreeGasLimitsTTL = 30 * time.Second
+
+func (c *ChainClient) getAccount(ctx context.Context, addr sdk.AccAddress) (sdk.AccountI, error) {
+	resp, err := queryWithEndpointRotation(ctx, c, func() (*authtypes.QueryAccountResponse, error) {
+		return c.authClient.Account(ctx, &authtypes.QueryAccountRequest{Address: addr.String()})
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to query account: %w", err)
+	}
+	if resp == nil || resp.Account == nil {
+		return nil, fmt.Errorf("empty account response")
+	}
+	var account sdk.AccountI
+	if err := c.interfaceRegistry.UnpackAny(resp.Account, &account); err != nil {
+		return nil, fmt.Errorf("failed to unpack account: %w", err)
+	}
+	return account, nil
+}
+
+// EnsureAccountOpened checks the operator's prerequisite for fee-free mining.
+func (c *ChainClient) EnsureAccountOpened(ctx context.Context) error {
+	resp, err := queryWithEndpointRotation(ctx, c, func() (*accountxtypes.QueryIsOpenedResponse, error) {
+		return c.accountxClient.IsOpened(ctx, &accountxtypes.QueryIsOpenedRequest{Address: c.address.String()})
+	})
+	if err != nil {
+		return fmt.Errorf("failed to check whether operator account is opened: %w", err)
+	}
+	if resp == nil {
+		return fmt.Errorf("empty operator account open-state response")
+	}
+	if !resp.Opened {
+		return fmt.Errorf("operator account is not opened for fee-free transactions: run aultd tx accountx open-account %s <fee-denom> --from <funded-wallet> --chain-id %s --node <rpc-endpoint>; query accountx params for the opening fee", c.address.String(), c.chainID)
+	}
+	return nil
+}
 
 // queryWithEndpointRotation retries fn on the current gRPC endpoint and
 // rotates to the next endpoint when all retries fail.
@@ -243,72 +279,92 @@ func (c *ChainClient) GetOwnerKeyInfo(ctx context.Context, ownerAddr string) (*m
 	return resp, nil
 }
 
-// GetOwnedLicenses queries all license IDs owned by an address (parallel with concurrency limit)
-func (c *ChainClient) GetOwnedLicenses(ctx context.Context, ownerAddr string) ([]uint64, error) {
-	// First get the balance to know how many licenses to query
-	balanceResp, err := queryWithEndpointRotation(ctx, c, func() (*licensetypes.QueryBalanceResponse, error) {
-		return c.licenseClient.BalanceOf(ctx, &licensetypes.QueryBalanceRequest{Owner: ownerAddr})
+// GetMiningLicenses selects owned or delegated licenses for the requested mining mode.
+func (c *ChainClient) GetMiningLicenses(ctx context.Context, minerAddr string, selfMining bool) ([]uint64, error) {
+	if selfMining {
+		return c.GetSelfMiningLicenses(ctx, minerAddr)
+	}
+	return c.GetDelegatedLicenses(ctx, minerAddr)
+}
+
+// GetSelfMiningLicenses returns active owned licenses that are not delegated away.
+func (c *ChainClient) GetSelfMiningLicenses(ctx context.Context, ownerAddr string) ([]uint64, error) {
+	seen := make(map[uint64]bool)
+	var candidates []uint64
+	var nextKey []byte
+	for {
+		resp, err := queryWithEndpointRotation(ctx, c, func() (*licensetypes.QueryLicensesByOwnerResponse, error) {
+			return c.licenseClient.LicensesByOwner(ctx, &licensetypes.QueryLicensesByOwnerRequest{
+				Owner:      ownerAddr,
+				Pagination: &query.PageRequest{Key: nextKey, Limit: 100},
+			})
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to query owned licenses: %w", err)
+		}
+		if resp == nil {
+			return nil, fmt.Errorf("empty owned licenses response")
+		}
+		for _, license := range resp.Licenses {
+			if license == nil {
+				return nil, fmt.Errorf("empty license response in owned page")
+			}
+			// Revoked licenses remain owned and would invalidate the whole submission batch.
+			if license.Status == licensetypes.LICENSE_STATUS_ACTIVE && !seen[license.Id] {
+				candidates = append(candidates, license.Id)
+				seen[license.Id] = true
+			}
+		}
+		if resp.Pagination == nil || len(resp.Pagination.NextKey) == 0 {
+			break
+		}
+		nextKey = resp.Pagination.NextKey
+	}
+
+	eligible, err := queryWithEndpointRotation(ctx, c, func() ([]bool, error) {
+		c.endpointMu.RLock()
+		queryClient := c.queryClient
+		c.endpointMu.RUnlock()
+		eligible := make([]bool, len(candidates))
+		errs := make([]error, len(candidates))
+		sem := make(chan struct{}, 10)
+		var wg sync.WaitGroup
+		for i, id := range candidates {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+				case <-ctx.Done():
+					errs[i] = ctx.Err()
+					return
+				}
+				defer func() { <-sem }()
+				resp, err := queryClient.LicenseDelegation(ctx, &minertypes.QueryLicenseDelegationRequest{LicenseId: id})
+				if err == nil && resp == nil {
+					err = fmt.Errorf("empty license delegation response")
+				}
+				errs[i] = err
+				eligible[i] = err == nil && !resp.IsDelegated
+			}()
+		}
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				return nil, fmt.Errorf("failed to query mining eligibility for license %d: %w", candidates[i], err)
+			}
+		}
+		return eligible, nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("failed to query license balance: %w", err)
+		return nil, err
 	}
-
-	if balanceResp.Balance == 0 {
-		return []uint64{}, nil
-	}
-
-	// Query license IDs in parallel (max 10 concurrent)
-	type result struct {
-		index uint64
-		id    uint64
-		err   error
-	}
-
-	const maxConcurrency = 10
-	sem := make(chan struct{}, maxConcurrency)
-	resultsChan := make(chan result, balanceResp.Balance)
-
-	var wg sync.WaitGroup
-	for i := uint64(0); i < balanceResp.Balance; i++ {
-		wg.Add(1)
-		go func(idx uint64) {
-			defer wg.Done()
-			sem <- struct{}{}        // Acquire
-			defer func() { <-sem }() // Release
-
-			tokenResp, err := c.licenseClient.TokenOfOwnerByIndex(ctx, &licensetypes.QueryTokenByOwnerIndexRequest{
-				Owner: ownerAddr,
-				Index: idx,
-			})
-			if err != nil {
-				resultsChan <- result{index: idx, err: err}
-				return
-			}
-			resultsChan <- result{index: idx, id: tokenResp.Id}
-		}(i)
-	}
-
-	// Close results channel when all goroutines complete
-	go func() {
-		wg.Wait()
-		close(resultsChan)
-	}()
-
-	// Collect results
-	licenses := make([]uint64, 0, balanceResp.Balance)
-	var failedIndices []uint64
-	for r := range resultsChan {
-		if r.err != nil {
-			failedIndices = append(failedIndices, r.index)
-			continue
+	licenses := make([]uint64, 0, len(candidates))
+	for i, id := range candidates {
+		if eligible[i] {
+			licenses = append(licenses, id)
 		}
-		licenses = append(licenses, r.id)
 	}
-
-	if len(failedIndices) > 0 {
-		fmt.Printf("      ⚠️  Warning: Failed to query %d licenses at indices: %v\n", len(failedIndices), failedIndices)
-	}
-
 	return licenses, nil
 }
 

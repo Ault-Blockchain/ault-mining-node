@@ -152,7 +152,7 @@ curl http://localhost:8080/health | jq
 | `CHAIN_RPC`          | `tcp://localhost:26657` | RPC endpoint(s), comma-separated for fallback   |
 | `CHAIN_ID`           | `ault_20904-1`          | Chain identifier                                |
 | `MINER_API_PORT`     | `8080`                  | API server port                                 |
-| `MINER_BATCH_SIZE`   | `1000`                  | Max submissions per batch (<=0 = fallback 1000) |
+| `MINER_BATCH_SIZE`   | `500`                  | Max submissions per batch (capped at 500; <=0 = fallback 500) |
 
 ## Useful Commands
 

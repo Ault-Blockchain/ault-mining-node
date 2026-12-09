@@ -5,10 +5,12 @@ A production-ready mining client for the Ault blockchain. Uses VRF-based mining 
 ## Features
 
 - **Batch Submission**: Automatically batches winning submissions to save gas costs
-- **Multi-License Support**: Mine with multiple licenses (owned or delegated)
+- **Multi-License Support**: Choose self-mining with owned licenses or operator mining with delegated licenses
 - **VRF-Based Mining**: Secure random number generation for fair mining
-- **Auto-Detection**: Automatically detects owned and delegated licenses
+- **Auto-Detection**: Refreshes the selected mode's licenses each epoch
 - **REST API**: Built-in health check endpoint
+
+The miner signs only fee-free transactions with a zero fee. If the chain no longer allows fee-free mining, including after `FreeMiningUntilEpoch`, submissions fail without switching to paid transactions. Opening the operator account still requires the on-chain opening fee and transaction gas described below.
 
 ## Quick Start
 
@@ -18,6 +20,8 @@ A production-ready mining client for the Ault blockchain. Uses VRF-based mining 
 cd miner
 make build
 ```
+
+Choose one mining mode. The default mines only licenses delegated to the configured wallet; see [Operator Mode](#operator-mode-mining-pool). For self-mining, configure the license owner's key and run with `--self-mining` to mine only its active owned licenses that are not delegated away. The modes do not combine owned and delegated licenses. Delegation changes take effect at an epoch boundary.
 
 ### 2. Generate VRF Key
 
@@ -32,18 +36,39 @@ export MINER_OPERATOR_KEY="<your-account-private-key-hex>"
 export MINER_VRF_KEY="<generated-vrf-private-key-hex>"
 export CHAIN_GRPC="localhost:9090"
 export CHAIN_RPC="tcp://localhost:26657"
+export CHAIN_ID="<your-chain-id>"
 ```
 
-### 4. Register VRF Key
+### 4. Open the Mining Account
+
+Before registering a VRF key or mining, the configured wallet (license owner or operator) must be opened for fee-free transactions. Check `aultd q accountx is-opened <miner-address>` first. If it is not opened, use `aultd` with a funded wallet to open it; the payer can be a different wallet. Funding the mining wallet alone does not open it:
+
+```bash
+aultd q accountx params --node "$CHAIN_RPC"
+aultd tx accountx open-account <miner-address> <fee-denom> \
+  --from <funded-wallet> --chain-id "$CHAIN_ID" --node "$CHAIN_RPC" \
+  --gas auto --gas-adjustment 1.3 --gas-prices 10000000aault
+aultd q accountx is-opened <miner-address> --node "$CHAIN_RPC"
+```
+
+Choose `fee-denom` from `allowed_fees` in the queried parameters and fund the payer for both the opening fee and transaction gas. Wait for confirmation before continuing. The miner checks the open flag and prints instructions; it does not spend funds to open accounts automatically.
+
+### 5. Register VRF Key
 
 ```bash
 ./aultmined set-key
 ```
 
-### 5. Start Mining
+### 6. Start Mining
 
 ```bash
 ./aultmined mine --yes
+```
+
+For self-mining with the license owner's key:
+
+```bash
+./aultmined mine --self-mining --yes
 ```
 
 ## Deploy to Fly.io
@@ -58,7 +83,8 @@ See **[Fly.io Deployment Guide](docs/FLY_DEPLOYMENT.md)**.
 | `aultmined keygen`     | Generate new secp256k1 operator wallet   |
 | `aultmined vrfkeygen`  | Generate new Ed25519 VRF keypair         |
 | `aultmined set-key`    | Register VRF public key on-chain         |
-| `aultmined mine`       | Start mining with all detected licenses  |
+| `aultmined mine`       | Start mining only delegated licenses |
+| `aultmined mine --self-mining` | Start mining only owned licenses not delegated away |
 | `aultmined mine --yes` | Start mining without confirmation prompt |
 
 ## Environment Variables
@@ -72,7 +98,7 @@ See **[Fly.io Deployment Guide](docs/FLY_DEPLOYMENT.md)**.
 | `CHAIN_RPC`          | No       | `tcp://localhost:26657` | `https://test-rpc.cloud.aultblockchain.xyz` | RPC endpoint(s), comma-separated for fallback  |
 | `CHAIN_ID`           | No       | `ault_20904-1`          | `ault_10904-1`                              | Chain identifier                       |
 | `MINER_API_PORT`     | No       | `8080`                  | -                                           | REST API port                          |
-| `MINER_BATCH_SIZE`   | No       | `1000`                  | -                                           | Max submissions per batch              |
+| `MINER_BATCH_SIZE`   | No       | `500`                  | -                                           | Max submissions per batch (capped at 500) |
 | `MINER_DATA_DIR`     | No       | `data`                  | `/data`                                     | Directory for auto-generated keys      |
 
 \*If both `MINER_OPERATOR_KEY` and `MINER_VRF_KEY` are unset, auto mode is enabled and keys are auto-generated.

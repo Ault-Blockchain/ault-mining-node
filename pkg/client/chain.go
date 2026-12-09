@@ -215,7 +215,7 @@ func (c *ChainClient) signTx(builder authtx.ExtensionOptionsTxBuilder, sequence 
 }
 
 // waitForTxConfirmation waits for a transaction to be included in a block
-func (c *ChainClient) waitForTxConfirmation(ctx context.Context, txHash string) error {
+func (c *ChainClient) waitForTxConfirmation(ctx context.Context, txHash string, sequence uint64) error {
 	const (
 		pollInterval = 3 * time.Second
 		maxAttempts  = 10 // 30s / 3s = 10
@@ -237,6 +237,9 @@ func (c *ChainClient) waitForTxConfirmation(ctx context.Context, txHash string) 
 			case <-time.After(pollInterval):
 			}
 		}
+	}
+	if account, err := c.getAccount(ctx, c.address); err == nil && account.GetSequence() > sequence {
+		return fmt.Errorf("sequence mismatch (expected %d, got %d): transaction %s was not confirmed", account.GetSequence(), sequence, txHash)
 	}
 	return fmt.Errorf("transaction not confirmed after %d seconds", maxAttempts*int(pollInterval.Seconds()))
 }
@@ -268,15 +271,9 @@ func (c *ChainClient) refreshAccountSequence(ctx context.Context, addr sdk.AccAd
 		return nil
 	}
 
-	accRes, err := queryWithEndpointRotation(ctx, c, func() (*authtypes.QueryAccountResponse, error) {
-		return c.authClient.Account(ctx, &authtypes.QueryAccountRequest{Address: addr.String()})
-	})
+	accI, err := c.getAccount(ctx, addr)
 	if err != nil {
-		return fmt.Errorf("failed to query account: %w", err)
-	}
-	var accI sdk.AccountI
-	if err := c.interfaceRegistry.UnpackAny(accRes.Account, &accI); err != nil {
-		return fmt.Errorf("failed to unpack account: %w", err)
+		return err
 	}
 	onChainAccNum := accI.GetAccountNumber()
 	onChainSeq := accI.GetSequence()

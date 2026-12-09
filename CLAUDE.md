@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Ault Miner Client - A Go-based VRF mining client for the Ault blockchain. Uses Ed25519 VRF (Verifiable Random Function) with micro proof-of-work for fair, decentralized mining. Supports batch transaction submission for gas efficiency and operator/delegation mining pools.
+Ault Miner Client - A Go-based VRF mining client for the Ault blockchain. Uses Ed25519 VRF (Verifiable Random Function) with micro proof-of-work for fair, decentralized mining. Defaults to mining delegated licenses; `mine --self-mining` selects owned licenses that are not delegated away. The two modes do not combine license lists. Supports batch transaction submission for gas efficiency.
 
 ## Build and Development Commands
 
@@ -72,7 +72,7 @@ Optional:
 - `CHAIN_GRPC_TLS` - default: false (true = TLS for every gRPC endpoint, plaintext schemes rejected, no fallback)
 - `CHAIN_RPC` - default: tcp://localhost:26657
 - `CHAIN_ID` - default: ault_20904-1
-- `MINER_BATCH_SIZE` - default: 1000 (max submissions per batch, 0 = fallback 1000)
+- `MINER_BATCH_SIZE` - default: 500 (max submissions per batch; values above 500 are capped, <=0 = fallback 500)
 
 ## Dependencies
 
