@@ -24,7 +24,7 @@ import (
 )
 
 // NewMinerManager creates a new miner manager for the owner
-func NewMinerManager(chainClient ChainClient) (*MinerManager, error) {
+func NewMinerManager(chainClient ChainClient, selfMining bool) (*MinerManager, error) {
 	// Load VRF key from environment variable
 	vrfPrivKey, vrfPubKey, err := loadVRFKeyFromEnv()
 	if err != nil {
@@ -38,45 +38,19 @@ func NewMinerManager(chainClient ChainClient) (*MinerManager, error) {
 	}
 	log.Printf("Owner address: %s", ownerAddr.String())
 
-	// Auto-detect licenses from chain (both owned and delegated) in parallel
-	log.Printf("Auto-detecting licenses from chain...")
-
-	var licenses []uint64
-	var ownedLicenses, delegatedLicenses []uint64
-	var ownedErr, delegatedErr error
-	var wg sync.WaitGroup
-
-	// Query owned and delegated licenses
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		ownedLicenses, ownedErr = chainClient.GetOwnedLicenses(context.Background(), ownerAddr.String())
-	}()
-	go func() {
-		defer wg.Done()
-		delegatedLicenses, delegatedErr = chainClient.GetDelegatedLicenses(context.Background(), ownerAddr.String())
-	}()
-	wg.Wait()
-
-	// Process results
-	if ownedErr != nil {
-		log.Printf("Warning: Failed to query owned licenses: %v", ownedErr)
-	} else if len(ownedLicenses) > 0 {
-		log.Printf("Auto-detected %d owned license(s)", len(ownedLicenses))
-		licenses = append(licenses, ownedLicenses...)
+	mode := "delegated"
+	if selfMining {
+		mode = "self"
 	}
-
-	if delegatedErr != nil {
-		log.Printf("Warning: Failed to query delegated licenses: %v", delegatedErr)
-	} else if len(delegatedLicenses) > 0 {
-		log.Printf("Auto-detected %d delegated license(s)", len(delegatedLicenses))
-		licenses = append(licenses, delegatedLicenses...)
+	log.Printf("Mining mode: %s (use --self-mining to mine owned licenses)", mode)
+	licenses, err := chainClient.GetMiningLicenses(context.Background(), ownerAddr.String(), selfMining)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query mining licenses: %w", err)
 	}
-
 	if len(licenses) == 0 {
-		log.Printf("No licenses found for %s", ownerAddr.String())
+		log.Printf("No mining licenses found for %s in %s mode; waiting for licenses", ownerAddr.String(), mode)
 	} else {
-		log.Printf("Total licenses to mine: %d", len(licenses))
+		log.Printf("Auto-detected %d mining license(s)", len(licenses))
 	}
 
 	// Initialize statistics
@@ -95,6 +69,7 @@ func NewMinerManager(chainClient ChainClient) (*MinerManager, error) {
 		vrfPrivKey:  vrfPrivKey,
 		vrfPubKey:   vrfPubKey,
 		licenses:    licenses,
+		selfMining:  selfMining,
 		chainClient: chainClient,
 		stats:       stats,
 	}
@@ -181,14 +156,20 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 		epochInfo = currentEpoch
 	}
 
+	// MonitorEpochs can resend an epoch (e.g. a lagging endpoint after a reset), and the jump above
+	// can land on one already processed. Skip it so VRF/PoW work isn't redone or resubmitted.
+	if epochInfo.Epoch == atomic.LoadUint64(&m.stats.LastProcessedEpoch) {
+		log.Printf("Epoch %d already processed; skipping", epochInfo.Epoch)
+		return
+	}
+
 	if m.stats.StartEpoch == 0 {
 		m.stats.StartEpoch = epochInfo.Epoch
 		atomic.StoreUint64(&m.stats.LastProcessedEpoch, 0)
 		log.Printf("Mining session started at epoch %d", epochInfo.Epoch)
 	}
 
-	// Query eligible licenses (delegated-licenses returns all minable licenses for this operator)
-	eligibleLicenses, err := m.chainClient.GetDelegatedLicenses(ctx, m.ownerAddr.String())
+	eligibleLicenses, err := m.chainClient.GetMiningLicenses(ctx, m.ownerAddr.String(), m.selfMining)
 	if err != nil {
 		log.Printf("Failed to query eligible licenses: %v", err)
 		return
@@ -434,7 +415,7 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 			log.Printf("⏱️  Submission window already closed for target epoch - check broadcast latency and window params")
 			reason = "epoch_out_of_window"
 		} else {
-			log.Printf("💡 Check chain connection and account balance for gas")
+			log.Printf("💡 Check chain connection and that the operator account is opened for fee-free txs")
 			reason = "send_failed"
 		}
 		// Aggregate by reason only; a per-license_id label would explode

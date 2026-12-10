@@ -4,11 +4,11 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	tmhash "github.com/cometbft/cometbft/crypto/tmhash"
 
-	sdkmath "cosmossdk.io/math"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	authtx "github.com/cosmos/cosmos-sdk/x/auth/tx"
@@ -29,10 +29,9 @@ func unitCountForMsg(msg sdk.Msg) uint64 {
 }
 
 const (
-	txMaxRetries    = 3
-	txRetryDelay    = 500 * time.Millisecond
-	txGasAdjustment = 1.2
-	txTimeout       = 30 * time.Second
+	txMaxRetries = 3
+	txRetryDelay = 500 * time.Millisecond
+	txTimeout    = 30 * time.Second
 )
 
 // BatchSubmitWork creates and broadcasts a MsgBatchSubmitWork transaction
@@ -53,7 +52,7 @@ func (c *ChainClient) BatchSubmitWork(ctx context.Context, workResults []minerty
 		Submitter:   fromAddr.String(),
 	}
 
-	txHash, err := c.broadcastTransaction(ctx, fromAddr, msg)
+	txHash, sequence, err := c.broadcastTransaction(ctx, fromAddr, msg)
 	if err != nil {
 		return "", err
 	}
@@ -61,7 +60,7 @@ func (c *ChainClient) BatchSubmitWork(ctx context.Context, workResults []minerty
 	// failures (duplicate work, ineligibility, invalid proof, young key, ...)
 	// surface in DeliverTx. Wait for the delivered result so callers can
 	// classify real failures instead of counting them as successes.
-	if err := c.waitForTxConfirmation(ctx, txHash); err != nil {
+	if err := c.waitForTxConfirmation(ctx, txHash, sequence); err != nil {
 		return txHash, err
 	}
 	fmt.Printf("Batch work submitted successfully! Tx: %s\n", txHash)
@@ -70,6 +69,9 @@ func (c *ChainClient) BatchSubmitWork(ctx context.Context, workResults []minerty
 
 // SetOwnerVRFKey sets the VRF key for the owner
 func (c *ChainClient) SetOwnerVRFKey(ctx context.Context, vrfPubkey []byte, nonce uint64, autoPoP bool) error {
+	if err := c.EnsureAccountOpened(ctx); err != nil {
+		return err
+	}
 	fromAddr, err := c.GetOwnerAddress()
 	if err != nil {
 		return err
@@ -116,25 +118,25 @@ func (c *ChainClient) SetOwnerVRFKey(ctx context.Context, vrfPubkey []byte, nonc
 		Owner:           fromAddr.String(),
 	}
 
-	txHash, err := c.broadcastTransaction(ctx, fromAddr, msg)
+	txHash, sequence, err := c.broadcastTransaction(ctx, fromAddr, msg)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("Owner VRF key set! Tx: %s\n", txHash)
-	return c.waitForTxConfirmation(ctx, txHash)
+	return c.waitForTxConfirmation(ctx, txHash, sequence)
 }
 
-// buildSignAndBroadcast builds, signs and broadcasts a tx with one msg.
+// broadcastTransaction signs and broadcasts one message, returning its hash and signed sequence.
 // Gas is derived from the chain's fee-free min gas for the msg (base +
 // perUnit * unitCount) with a fallback for msgs not registered in accountx.
-func (c *ChainClient) buildSignAndBroadcast(ctx context.Context, fromAddr sdk.AccAddress, msg sdk.Msg) (string, error) {
+func (c *ChainClient) broadcastTransaction(ctx context.Context, fromAddr sdk.AccAddress, msg sdk.Msg) (string, uint64, error) {
 	// Serialize signing/broadcasting to avoid concurrent sequence races
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	// Ensure local account number/sequence cache is initialized
 	if err := c.refreshAccountSequence(ctx, fromAddr, false); err != nil {
-		return "", err
+		return "", 0, err
 	}
 
 	unitCount := unitCountForMsg(msg)
@@ -148,88 +150,47 @@ func (c *ChainClient) buildSignAndBroadcast(ctx context.Context, fromAddr sdk.Ac
 
 	for endpointAttempt := 0; endpointAttempt < len(c.grpcEndpoints); endpointAttempt++ {
 		for attempt := 0; attempt <= txMaxRetries; attempt++ {
-			// Check free gas eligibility FIRST with original gas limit
-			// This must be done before gas adjustment to stay within FreeMiningMaxGasLimit
-			var estGas uint64
-			var fees sdk.Coins
-			var floor sdkmath.LegacyDec
-			var simGas uint64
-			useFreeGas := c.isFreeGasEligible(ctx)
-
-			if useFreeGas {
-				// Use original gas limit to stay within free gas limit (no 1.2x adjustment)
-				estGas = gasLimit
-				simGas = gasLimit
-				fees = sdk.NewCoins()
-			} else {
-				// Simulate gas and apply adjustment for paid transactions
-				var simErr error
-				simGas, simErr = c.simulateGas(ctx, fromAddr, msg)
-				if simErr != nil {
-					simGas = gasLimit
-				}
-				estGas = uint64(float64(simGas)*txGasAdjustment + 0.9999)
-				if estGas < gasLimit {
-					estGas = gasLimit
-				}
-				var feeErr error
-				fees, floor, feeErr = c.computeFees(estGas)
-				if feeErr != nil {
-					return "", feeErr
-				}
-			}
-
-			// Build tx fresh each attempt
+			// Build tx fresh each attempt. Miner txs are always fee-free; the fee is never derived from gRPC responses.
 			builder := c.txConfig.NewTxBuilder()
 			if err := builder.SetMsgs(msg); err != nil {
-				return "", fmt.Errorf("failed to set msg: %w", err)
+				return "", 0, fmt.Errorf("failed to set msg: %w", err)
 			}
-			builder.SetGasLimit(estGas)
-			builder.SetFeeAmount(fees)
+			builder.SetGasLimit(gasLimit)
+			builder.SetFeeAmount(sdk.NewCoins())
 
 			// Sign using private key
+			sequence := c.nextSeq
 			extBuilder, ok := builder.(authtx.ExtensionOptionsTxBuilder)
 			if !ok {
-				return "", fmt.Errorf("tx builder does not support extensions")
+				return "", 0, fmt.Errorf("tx builder does not support extensions")
 			}
-			if err := c.signTx(extBuilder, c.nextSeq); err != nil {
-				return "", fmt.Errorf("failed to sign tx: %w", err)
+			if err := c.signTx(extBuilder, sequence); err != nil {
+				return "", 0, fmt.Errorf("failed to sign tx: %w", err)
 			}
 
 			// Encode and broadcast with timeout
 			txBytes, err := c.txConfig.TxEncoder()(builder.GetTx())
 			if err != nil {
-				return "", fmt.Errorf("failed to encode tx: %w", err)
+				return "", 0, fmt.Errorf("failed to encode tx: %w", err)
 			}
 
 			// Precompute tx hash for idempotency checks on network errors
 			preHash := fmt.Sprintf("%X", tmhash.Sum(txBytes))
 			mode := txtypes.BroadcastMode_BROADCAST_MODE_SYNC
 
-			// Concise logging of gas/fees/mode/seq
-			if attempt == 0 {
-				if useFreeGas {
-					log.Printf("tx gas: used=%d fee=FREE mode=%s seq=%d", estGas, mode.String(), c.nextSeq)
-				} else if !floor.IsZero() {
-					log.Printf("tx gas: sim=%d adj=%.2f used=%d fee=%s floor=%s mode=%s seq=%d", simGas, txGasAdjustment, estGas, fees.String(), floor.String(), mode.String(), c.nextSeq)
-				} else {
-					log.Printf("tx gas: sim=%d adj=%.2f used=%d fee=%s mode=%s seq=%d", simGas, txGasAdjustment, estGas, fees.String(), mode.String(), c.nextSeq)
-				}
-			} else {
-				log.Printf("retry #%d: gas used=%d fee=%s mode=%s seq=%d", attempt, estGas, fees.String(), mode.String(), c.nextSeq)
-			}
+			log.Printf("tx attempt=%d gas_limit=%d fee=FREE mode=%s seq=%d", attempt, gasLimit, mode, c.nextSeq)
 			bctx, cancel := context.WithTimeout(ctx, txTimeout)
 			defer cancel()
 			resp, err := c.txClient.BroadcastTx(bctx, &txtypes.BroadcastTxRequest{TxBytes: txBytes, Mode: mode})
 			if err != nil {
 				lastErr = fmt.Errorf("broadcast error: %w", err)
 				if ok, derr := c.detectDelivered(bctx, preHash); derr == nil && ok {
-					return preHash, nil
+					return preHash, sequence, nil
 				}
 			} else if resp.TxResponse != nil {
 				if resp.TxResponse.Code == 0 {
 					c.nextSeq++
-					return resp.TxResponse.TxHash, nil
+					return resp.TxResponse.TxHash, sequence, nil
 				}
 
 				raw := resp.TxResponse.RawLog
@@ -237,22 +198,23 @@ func (c *ChainClient) buildSignAndBroadcast(ctx context.Context, fromAddr sdk.Ac
 					// HA peers sharing this key keep advancing chain seq faster
 					// than we retry; bail out before we burn the submission window.
 					c.nextSeq = expected
-					return "", fmt.Errorf("sequence mismatch (expected %d, got %d)", expected, got)
+					return "", 0, fmt.Errorf("sequence mismatch (expected %d, got %d)", expected, got)
 				} else if isOutOfGas(raw) {
-					gasLimit = uint64(float64(estGas)*1.3 + 0.9999)
-					log.Printf("out of gas reported; increasing gas to %d and retrying", gasLimit)
-					lastErr = fmt.Errorf("out of gas, retrying with higher limit")
+					// Raising gas would leave the fee-free gas window, so retrying can't help.
+					return "", 0, fmt.Errorf("out of gas at fee-free gas limit %d: %s", gasLimit, raw)
 				} else if isChainDuplicateSubmission(raw) {
 					// Credit already recorded on-chain (HA peer beat us); resigning cannot undo it.
-					return "", fmt.Errorf("tx failed code=%d: %s", resp.TxResponse.Code, raw)
+					return "", 0, fmt.Errorf("tx failed code=%d: %s", resp.TxResponse.Code, raw)
 				} else if isDuplicateTx(raw) {
 					txHash = resp.TxResponse.TxHash
 					if txHash == "" {
 						txHash = preHash
 					}
-					if werr := c.waitForTxConfirmation(ctx, txHash); werr == nil {
+					if werr := c.waitForTxConfirmation(ctx, txHash, sequence); werr == nil {
 						c.nextSeq++
-						return txHash, nil
+						return txHash, sequence, nil
+					} else if strings.Contains(werr.Error(), "sequence mismatch") {
+						return txHash, sequence, werr
 					}
 					lastErr = fmt.Errorf("duplicate tx reported but not confirmed yet")
 				} else {
@@ -275,13 +237,7 @@ func (c *ChainClient) buildSignAndBroadcast(ctx context.Context, fromAddr sdk.Ac
 	}
 
 	if lastErr != nil {
-		return "", lastErr
+		return "", 0, lastErr
 	}
-	return txHash, fmt.Errorf("broadcast failed without explicit error")
-}
-
-// broadcastTransaction broadcasts a transaction using operator funds. Gas is
-// derived from the chain's fee-free min gas settings for the msg type.
-func (c *ChainClient) broadcastTransaction(ctx context.Context, fromAddr sdk.AccAddress, msg sdk.Msg) (string, error) {
-	return c.buildSignAndBroadcast(ctx, fromAddr, msg)
+	return txHash, 0, fmt.Errorf("broadcast failed without explicit error")
 }

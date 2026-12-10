@@ -65,7 +65,23 @@ VRF public key: deadbeef...
 
 Copy the operator address for the next step.
 
-### Step 4: Delegate Licenses
+### Step 4: Open the Operator Account
+
+Use a funded wallet on your local machine to open the auto-generated operator address from the logs. The payer can be different from the operator, so the operator key stays on Fly.io. Query `accountx params` for the network's `allowed_fees`, then send:
+
+```bash
+aultd q accountx params --node https://test-rpc.cloud.aultblockchain.xyz
+aultd tx accountx open-account <operator-address> <fee-denom> \
+  --from <funded-wallet> --chain-id ault_10904-1 \
+  --node https://test-rpc.cloud.aultblockchain.xyz \
+  --gas auto --gas-adjustment 1.3 --gas-prices 10000000aault
+aultd q accountx is-opened <operator-address> \
+  --node https://test-rpc.cloud.aultblockchain.xyz
+```
+
+Fund the payer for the opening fee and transaction gas. Wait for confirmation. The miner never opens accounts automatically; if delegation arrives first, it logs instructions and retries until the account is opened.
+
+### Step 5: Delegate Licenses
 
 From your **main wallet**, delegate your mining licenses to the operator:
 
@@ -82,7 +98,7 @@ aultd tx miner delegate-mining <operator-address> <license-id-1> <license-id-2> 
   --gas 200000 --gas-prices 10000000aault -y
 ```
 
-### Step 5: Watch Mining Start
+### Step 6: Watch Mining Start
 
 Once licenses are delegated:
 
@@ -172,7 +188,7 @@ aultd q miner delegated-licenses <operator-address> \
 
 ### VRF registration keeps retrying
 
-This is normal. VRF registration only works after a license is delegated. Once you delegate, it should succeed within 30-60 seconds.
+VRF registration requires an owned or delegated license and an opened mining account. In the operator setup above, wait for delegation to take effect and check that the operator account is opened.
 
 ### Health check failing
 
@@ -249,7 +265,7 @@ fly secrets set \
 fly deploy
 ```
 
-In manual mode, you must register the VRF key yourself before mining works:
+In manual mode, use a license owner key for self-mining or a separate operator key for delegated mining. The default mines only delegated licenses; for self-mining, pass `--self-mining` to `mine` (including the container command). Check that the configured account is opened as described above, then register its VRF key before mining:
 
 ```bash
 export MINER_OPERATOR_KEY="<key>"
@@ -328,7 +344,7 @@ Update your `fly.toml`:
 ```toml
 [env]
   MINER_AUTO_MODE = "false"      # Disable auto mode
-  MINER_BATCH_SIZE = "1000"
+  MINER_BATCH_SIZE = "500"
 
 # Remove the [mounts] section - no volume needed with secrets
 # [mounts]

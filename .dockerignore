@@ -1,5 +1,6 @@
 # flyctl launch added from .gitignore
 # Build artifacts
+.git
 build
 **/aultmined
 **/aultmined-*

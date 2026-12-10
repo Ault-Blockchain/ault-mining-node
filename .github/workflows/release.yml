@@ -12,6 +12,7 @@ permissions:
 
 env:
   GO_VERSION: '1.25'
+  GOPRIVATE: github.com/Ault-Blockchain/*
 
 concurrency:
   group: miner-release-${{ github.ref }}
@@ -49,12 +50,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.GH_PAT }}
+          persist-credentials: false
           fetch-depth: 0
-
-      - name: Configure Git for private repos
-        run: |
-          git config --global url."https://${{ secrets.GH_PAT }}:@github.com/".insteadOf "https://github.com/"
-          echo "GOPRIVATE=github.com/Ault-Blockchain/*" >> $GITHUB_ENV
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -80,6 +77,7 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: ${{ matrix.cgo }}
           CC: ${{ matrix.cc }}
+          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
           BINARY_NAME="aultmined-${{ matrix.goos }}-${{ matrix.goarch }}${{ matrix.ext }}"
           if [ "${GITHUB_REF}" != "${GITHUB_REF#refs/tags/}" ]; then
@@ -90,7 +88,7 @@ jobs:
           DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           VERSION_PKG=github.com/Ault-Blockchain/ault-miner-node/internal/version
           echo "Building ${BINARY_NAME} ${VERSION}"
-          go build -trimpath -ldflags="-s -w \
+          sh scripts/with-github-auth.sh go build -trimpath -ldflags="-s -w \
             -X ${VERSION_PKG}.Version=${VERSION} \
             -X ${VERSION_PKG}.Commit=${GITHUB_SHA} \
             -X ${VERSION_PKG}.Date=${DATE}" \
@@ -144,10 +142,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           token: ${{ secrets.GH_PAT }}
-
-      - name: Configure Git for private repos
-        run: |
-          git config --global url."https://${{ secrets.GH_PAT }}:@github.com/".insteadOf "https://github.com/"
+          persist-credentials: false
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v3
