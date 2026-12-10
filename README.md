@@ -8,7 +8,7 @@ A production-ready mining client for the Ault blockchain. Uses VRF-based mining 
 - **Multi-License Support**: Choose self-mining with owned licenses or operator mining with delegated licenses
 - **VRF-Based Mining**: Secure random number generation for fair mining
 - **Auto-Detection**: Refreshes the selected mode's licenses each epoch
-- **REST API**: Built-in health check endpoint
+- **REST API**: Built-in health check and version endpoints
 
 The miner signs only fee-free transactions with a zero fee. If the chain no longer allows fee-free mining, including after `FreeMiningUntilEpoch`, submissions fail without switching to paid transactions. Opening the operator account still requires the on-chain opening fee and transaction gas described below.
 
@@ -86,6 +86,8 @@ See **[Fly.io Deployment Guide](docs/FLY_DEPLOYMENT.md)**.
 | `aultmined mine`       | Start mining only delegated licenses |
 | `aultmined mine --self-mining` | Start mining only owned licenses not delegated away |
 | `aultmined mine --yes` | Start mining without confirmation prompt |
+| `aultmined version`    | Print version, commit and build date     |
+| `aultmined --version`  | Print version (short form, `-v`)         |
 
 ## Environment Variables
 
