@@ -52,8 +52,7 @@ type fakeChainClient struct {
 	miningLicenses    func(context.Context, bool) ([]uint64, error)
 	epochChan         chan<- *minertypes.QueryEpochResponse
 	submitErr         error
-	delegatedEpochs   func(context.Context, func(*minertypes.QueryEpochResponse, []uint64)) error
-	selfMiningEpochs  func(context.Context, func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error
+	miningEpochs      func(context.Context, bool, func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error
 	latestBlockTime   func(context.Context) (time.Time, error)
 }
 
@@ -69,7 +68,13 @@ func (f *fakeChainClient) GetLicenseMinerInfo(ctx context.Context, licenseID uin
 	return nil, nil
 }
 
-func (f *fakeChainClient) GetDelegatedLicenses(ctx context.Context, operator string) ([]uint64, error) {
+func (f *fakeChainClient) GetMiningLicenses(ctx context.Context, _ string, selfMining bool) ([]uint64, error) {
+	if f.miningLicenses != nil {
+		return f.miningLicenses(ctx, selfMining)
+	}
+	if selfMining {
+		return f.ownedLicenses, nil
+	}
 	if f.delegatedErr != nil {
 		return nil, f.delegatedErr
 	}
@@ -79,27 +84,13 @@ func (f *fakeChainClient) GetDelegatedLicenses(ctx context.Context, operator str
 	return []uint64{1}, nil
 }
 
-func (f *fakeChainClient) GetMiningLicenses(ctx context.Context, miner string, selfMining bool) ([]uint64, error) {
-	if f.miningLicenses != nil {
-		return f.miningLicenses(ctx, selfMining)
-	}
-	if selfMining {
-		return f.ownedLicenses, nil
-	}
-	return f.GetDelegatedLicenses(ctx, miner)
-}
-
 func (f *fakeChainClient) MonitorEpochs(ctx context.Context, epochChan chan<- *minertypes.QueryEpochResponse) error {
 	f.epochChan = epochChan
 	return nil
 }
 
-func (f *fakeChainClient) MonitorDelegatedEpochs(ctx context.Context, publish func(*minertypes.QueryEpochResponse, []uint64)) error {
-	return f.delegatedEpochs(ctx, publish)
-}
-
-func (f *fakeChainClient) MonitorSelfMiningEpochs(ctx context.Context, publish func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error {
-	return f.selfMiningEpochs(ctx, publish)
+func (f *fakeChainClient) MonitorMiningEpochs(ctx context.Context, selfMining bool, publish func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error {
+	return f.miningEpochs(ctx, selfMining, publish)
 }
 
 func (f *fakeChainClient) LatestBlockTime(ctx context.Context) (time.Time, error) {
@@ -161,7 +152,7 @@ func TestStreamingMinerUsesEventLicenseSnapshots(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 
-				var publish func(*minertypes.QueryEpochResponse, []uint64)
+				var publish func(*minertypes.QueryEpochResponse, time.Time, []uint64)
 				var lookups uint64
 				var grpcEpoch atomic.Pointer[minertypes.QueryEpochResponse]
 				chainClient := &fakeChainClient{
@@ -172,13 +163,16 @@ func TestStreamingMinerUsesEventLicenseSnapshots(t *testing.T) {
 						atomic.AddUint64(&lookups, 1)
 						return nil, errors.New("unexpected mining license lookup")
 					},
-					delegatedEpochs: func(ctx context.Context, update func(*minertypes.QueryEpochResponse, []uint64)) error {
+					miningEpochs: func(ctx context.Context, selfMining bool, update func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error {
+						if selfMining {
+							return errors.New("expected delegated mining")
+						}
 						publish = update
 						<-ctx.Done()
 						return ctx.Err()
 					},
 				}
-				manager, err := NewStreamingMinerManager(chainClient)
+				manager, err := NewStreamingMinerManager(chainClient, false)
 				require.NoError(t, err)
 				done := make(chan error, 1)
 				go func() { done <- manager.Start(ctx) }()
@@ -197,7 +191,7 @@ func TestStreamingMinerUsesEventLicenseSnapshots(t *testing.T) {
 						grpcEpoch.Store(epoch)
 					}
 					submissionsBefore := len(chainClient.submissions)
-					publish(epoch, []uint64{id})
+					publish(epoch, time.Time{}, []uint64{id})
 					synctest.Wait()
 					if tc.startsBehind {
 						require.Len(t, chainClient.submissions, submissionsBefore)
@@ -424,17 +418,21 @@ func TestSelfMiningSubmitsOnlyWithCaughtUpLicenseState(t *testing.T) {
 					Epoch: 100, Seed: make([]byte, 32), Threshold: bytes.Repeat([]byte{0xff}, 32),
 				}
 				blockTime := time.Now()
-				var publish func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)
-				var heightChecks atomic.Uint64
+				var publish func(*minertypes.QueryEpochResponse, time.Time, []uint64)
+				var tipChecks int
 				chainClient := &fakeChainClient{
 					currentEpoch: epoch,
-					selfMiningEpochs: func(ctx context.Context, update func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error {
+					miningEpochs: func(ctx context.Context, selfMining bool, update func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error {
+						if !selfMining {
+							return errors.New("expected self-mining")
+						}
 						publish = update
 						<-ctx.Done()
 						return ctx.Err()
 					},
 					latestBlockTime: func(context.Context) (time.Time, error) {
-						if heightChecks.Add(1) == 1 {
+						tipChecks++
+						if tipChecks == 1 {
 							return blockTime.Add(tc.lag), nil
 						}
 						return blockTime.Add(31 * time.Second), nil
@@ -447,10 +445,10 @@ func TestSelfMiningSubmitsOnlyWithCaughtUpLicenseState(t *testing.T) {
 				synctest.Wait()
 
 				require.NotNil(t, publish)
-				publish(epoch, 10, blockTime, []uint64{7, 9})
+				publish(epoch, blockTime, []uint64{7, 9})
 				synctest.Wait()
 				require.Empty(t, chainClient.submissions, "the license index is 31 seconds behind")
-				publish(epoch, 11, blockTime.Add(time.Second), []uint64{7, 8})
+				publish(epoch, blockTime.Add(time.Second), []uint64{7, 8})
 				time.Sleep(time.Second)
 				synctest.Wait()
 

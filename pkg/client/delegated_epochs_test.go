@@ -104,7 +104,7 @@ func TestDelegatedBlockSubscriptionFailsOverAfterStalledHandshake(t *testing.T) 
 	published := make(chan snapshot, 1)
 	done := make(chan error, 1)
 	go func() {
-		done <- c.MonitorDelegatedEpochs(ctx, func(info *minertypes.QueryEpochResponse, ids []uint64) {
+		done <- c.MonitorMiningEpochs(ctx, false, func(info *minertypes.QueryEpochResponse, _ time.Time, ids []uint64) {
 			published <- snapshot{info.Epoch, ids}
 		})
 	}()
@@ -209,8 +209,8 @@ func TestSelfMiningStreamReplaysMissingBlocksBeforePublishing(t *testing.T) {
 	published := make(chan snapshot, 1)
 	done := make(chan error, 1)
 	go func() {
-		done <- c.MonitorSelfMiningEpochs(ctx, func(_ *minertypes.QueryEpochResponse, height int64, blockTime time.Time, ids []uint64) {
-			if height == 12 {
+		done <- c.MonitorMiningEpochs(ctx, true, func(_ *minertypes.QueryEpochResponse, blockTime time.Time, ids []uint64) {
+			if blockTime.Equal(tipTime) {
 				select {
 				case published <- snapshot{blockTime, ids}:
 				case <-ctx.Done():

@@ -31,20 +31,10 @@ type miningEpochState struct {
 	epoch  *minertypes.QueryEpochResponse
 }
 
-// MonitorDelegatedEpochs publishes the epoch and license snapshot derived from committed blocks.
-func (c *ChainClient) MonitorDelegatedEpochs(ctx context.Context, publish func(*minertypes.QueryEpochResponse, []uint64)) error {
-	return c.monitorMiningEpochs(ctx, false, func(info *minertypes.QueryEpochResponse, _ int64, _ time.Time, licenses []uint64) {
-		publish(info, licenses)
-	})
-}
-
-// MonitorSelfMiningEpochs reports the latest indexed self-mining snapshot.
-// A nil epoch marks an interrupted stream until its block history is caught up again.
-func (c *ChainClient) MonitorSelfMiningEpochs(ctx context.Context, publish func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error {
-	return c.monitorMiningEpochs(ctx, true, publish)
-}
-
-func (c *ChainClient) monitorMiningEpochs(ctx context.Context, selfMining bool, publish func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error {
+// MonitorMiningEpochs publishes indexed licenses on each epoch change for delegated
+// mining and on every indexed block for self-mining. A nil epoch invalidates the
+// self-mining snapshot while the stream is interrupted.
+func (c *ChainClient) MonitorMiningEpochs(ctx context.Context, selfMining bool, publish func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error {
 	state := &miningEpochState{}
 	for ctx.Err() == nil {
 		for _, endpoint := range c.rpcEndpoints {
@@ -53,7 +43,7 @@ func (c *ChainClient) monitorMiningEpochs(ctx context.Context, selfMining bool, 
 			}
 			err := c.monitorMiningBlocks(ctx, endpoint, selfMining, state, publish)
 			if selfMining {
-				publish(nil, 0, time.Time{}, nil)
+				publish(nil, time.Time{}, nil)
 			}
 			if err != nil && ctx.Err() == nil {
 				metricChainReachable.Set(0)
@@ -69,7 +59,7 @@ func (c *ChainClient) monitorMiningEpochs(ctx context.Context, selfMining bool, 
 	return ctx.Err()
 }
 
-func (c *ChainClient) monitorMiningBlocks(ctx context.Context, endpoint string, selfMining bool, state *miningEpochState, publish func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error {
+func (c *ChainClient) monitorMiningBlocks(ctx context.Context, endpoint string, selfMining bool, state *miningEpochState, publish func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error {
 	httpClient, err := jsonrpcclient.DefaultHTTPClient(endpoint)
 	if err != nil {
 		return err
@@ -137,7 +127,7 @@ func (c *ChainClient) monitorMiningBlocks(ctx context.Context, endpoint string, 
 			}
 			metricChainReachable.Set(1)
 			if state.epoch != nil && (selfMining || state.epoch != previousEpoch) {
-				publish(state.epoch, state.height, block.Block.Time, state.cache.licenses())
+				publish(state.epoch, block.Block.Time, state.cache.licenses())
 			}
 		}
 	}

@@ -384,13 +384,9 @@ func mineCmd() *cobra.Command {
 			}
 			defer chainClient.Close()
 
-			streamDelegations := continuous && !selfMining
 			newManager := func(licenses []uint64) (*mining.MinerManager, error) {
-				if continuous && selfMining {
-					return mining.NewStreamingSelfMinerManager(chainClient)
-				}
-				if streamDelegations {
-					return mining.NewStreamingMinerManager(chainClient)
+				if continuous {
+					return mining.NewStreamingMinerManager(chainClient, selfMining)
 				}
 				return mining.NewMinerManager(chainClient, selfMining, licenses...)
 			}
@@ -453,7 +449,7 @@ func mineCmd() *cobra.Command {
 
 					var licenses []uint64
 					var ready bool
-					if streamDelegations {
+					if continuous && !selfMining {
 						ready, err = chainClient.HasDelegatedLicenses(ctx, ownerAddr.String())
 					} else {
 						licenses, err = chainClient.GetMiningLicenses(ctx, ownerAddr.String(), selfMining)

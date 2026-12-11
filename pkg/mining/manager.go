@@ -29,14 +29,9 @@ func NewMinerManager(chainClient ChainClient, selfMining bool, initialLicenses .
 	return newMinerManager(chainClient, selfMining, false, initialLicenses)
 }
 
-// NewStreamingMinerManager loads the delegated license snapshot at the first streamed epoch.
-func NewStreamingMinerManager(chainClient ChainClient) (*MinerManager, error) {
-	return newMinerManager(chainClient, false, true, nil)
-}
-
-// NewStreamingSelfMinerManager loads an owned-license snapshot from the block stream.
-func NewStreamingSelfMinerManager(chainClient ChainClient) (*MinerManager, error) {
-	return newMinerManager(chainClient, true, true, nil)
+// NewStreamingMinerManager loads a license snapshot at the first streamed epoch.
+func NewStreamingMinerManager(chainClient ChainClient, selfMining bool) (*MinerManager, error) {
+	return newMinerManager(chainClient, selfMining, true, nil)
 }
 
 func newMinerManager(chainClient ChainClient, selfMining, streamLicenses bool, initialLicenses []uint64) (*MinerManager, error) {
@@ -150,12 +145,9 @@ func (m *MinerManager) Start(ctx context.Context) error {
 	// Expose operator address as info gauge for label joins in Prometheus/Grafana.
 	metricOperatorInfo.WithLabelValues(m.ownerAddr.String()).Set(1)
 
-	if m.selfMining {
+	if m.selfMining || m.streamLicenses {
 		m.streamLicenses = true
-		return m.startSelfMining(ctx)
-	}
-	if m.streamLicenses {
-		return m.startDelegated(ctx)
+		return m.startStreaming(ctx)
 	}
 
 	// Start monitoring epochs

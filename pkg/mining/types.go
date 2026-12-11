@@ -24,7 +24,6 @@ type MinerManager struct {
 	refreshingLicenses bool // guarded by licensesMu
 	streamLicenses     bool
 	indexedEpoch       uint64 // guarded by licensesMu
-	indexedHeight      int64
 	indexedBlockTime   time.Time
 	indexedLicenses    []uint64
 }
@@ -37,8 +36,7 @@ type ChainClient interface {
 	GetLicenseMinerInfo(ctx context.Context, licenseID uint64) (*minertypes.QueryLicenseMinerInfoResponse, error)
 	GetMiningLicenses(ctx context.Context, miner string, selfMining bool) ([]uint64, error)
 	MonitorEpochs(ctx context.Context, epochChan chan<- *minertypes.QueryEpochResponse) error
-	MonitorDelegatedEpochs(ctx context.Context, publish func(*minertypes.QueryEpochResponse, []uint64)) error
-	MonitorSelfMiningEpochs(ctx context.Context, publish func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error
+	MonitorMiningEpochs(ctx context.Context, selfMining bool, publish func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error
 	LatestBlockTime(ctx context.Context) (time.Time, error)
 	GetParams(ctx context.Context) (*minertypes.Params, error)
 	BatchSubmitWork(ctx context.Context, workResults []minertypes.WorkSubmission) (string, error)
