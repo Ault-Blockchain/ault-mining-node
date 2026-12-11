@@ -1,13 +1,16 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	abci "github.com/cometbft/cometbft/abci/types"
@@ -24,6 +27,32 @@ import (
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
+
+func TestMiningSubscriptionDoesNotLogRPCCredentials(t *testing.T) {
+	var output bytes.Buffer
+	previousWriter := log.Writer()
+	log.SetOutput(&output)
+	t.Cleanup(func() { log.SetOutput(previousWriter) })
+
+	synctest.Test(t, func(t *testing.T) {
+		c := &ChainClient{rpcEndpoints: []string{
+			"invalid://rpc-user:rpc-password@rpc.example?token=secret-token",
+			"https://rpc-user:rpc-password@bad%host?token=secret-token",
+		}}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- c.MonitorMiningEpochs(ctx, false, nil) }()
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+
+	require.NotContains(t, output.String(), "rpc-user")
+	require.NotContains(t, output.String(), "rpc-password")
+	require.NotContains(t, output.String(), "secret-token")
+	require.Contains(t, output.String(), "RPC endpoint 1")
+	require.Contains(t, output.String(), "RPC endpoint 2")
+}
 
 type delegatedBlockLicenseQuery struct {
 	minertypes.QueryClient

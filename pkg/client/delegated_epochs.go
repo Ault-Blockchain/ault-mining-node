@@ -3,8 +3,10 @@ package client
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -38,7 +40,7 @@ type miningEpochState struct {
 func (c *ChainClient) MonitorMiningEpochs(ctx context.Context, selfMining bool, publish func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error {
 	state := &miningEpochState{}
 	for ctx.Err() == nil {
-		for _, endpoint := range c.rpcEndpoints {
+		for i, endpoint := range c.rpcEndpoints {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -48,7 +50,12 @@ func (c *ChainClient) MonitorMiningEpochs(ctx context.Context, selfMining bool, 
 			}
 			if err != nil && ctx.Err() == nil {
 				metricChainReachable.Set(0)
-				log.Printf("Block subscription interrupted on %s: %v", endpoint, err)
+				var endpointErr *url.Error
+				if errors.As(err, &endpointErr) {
+					// The URL in parse and transport errors may contain credentials.
+					err = endpointErr.Err
+				}
+				log.Printf("Block subscription interrupted on RPC endpoint %d: %v", i+1, err)
 			}
 		}
 		select {
