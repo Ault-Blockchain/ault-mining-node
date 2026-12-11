@@ -20,6 +20,10 @@ import (
 // them up automatically without hammering the query on every tx.
 const feeFreeGasLimitsTTL = 30 * time.Second
 
+// Bound each license RPC independently so large inventories can still finish
+// even when a full, paginated fetch takes several minutes.
+const licenseQueryTimeout = 10 * time.Second
+
 func (c *ChainClient) getAccount(ctx context.Context, addr sdk.AccAddress) (sdk.AccountI, error) {
 	resp, err := queryWithEndpointRotation(ctx, c, func() (*authtypes.QueryAccountResponse, error) {
 		return c.authClient.Account(ctx, &authtypes.QueryAccountRequest{Address: addr.String()})
@@ -281,10 +285,22 @@ func (c *ChainClient) GetOwnerKeyInfo(ctx context.Context, ownerAddr string) (*m
 
 // GetMiningLicenses selects owned or delegated licenses for the requested mining mode.
 func (c *ChainClient) GetMiningLicenses(ctx context.Context, minerAddr string, selfMining bool) ([]uint64, error) {
-	if selfMining {
-		return c.GetSelfMiningLicenses(ctx, minerAddr)
+	// Borrow the current connection. Any connections opened during license
+	// failover belong to this query so rotation won't interrupt mining.
+	c.endpointMu.RLock()
+	queryClient := &ChainClient{
+		grpcEndpoints: append([]grpcEndpointConfig(nil), c.grpcEndpoints...),
+		protoCodec:    c.protoCodec,
+		queryClient:   c.queryClient,
+		licenseClient: c.licenseClient,
 	}
-	return c.GetDelegatedLicenses(ctx, minerAddr)
+	c.endpointMu.RUnlock()
+	defer queryClient.Close()
+
+	if selfMining {
+		return queryClient.GetSelfMiningLicenses(ctx, minerAddr)
+	}
+	return queryClient.GetDelegatedLicenses(ctx, minerAddr)
 }
 
 // GetSelfMiningLicenses returns active owned licenses that are not delegated away.
@@ -294,7 +310,9 @@ func (c *ChainClient) GetSelfMiningLicenses(ctx context.Context, ownerAddr strin
 	var nextKey []byte
 	for {
 		resp, err := queryWithEndpointRotation(ctx, c, func() (*licensetypes.QueryLicensesByOwnerResponse, error) {
-			return c.licenseClient.LicensesByOwner(ctx, &licensetypes.QueryLicensesByOwnerRequest{
+			queryCtx, cancel := context.WithTimeout(ctx, licenseQueryTimeout)
+			defer cancel()
+			return c.licenseClient.LicensesByOwner(queryCtx, &licensetypes.QueryLicensesByOwnerRequest{
 				Owner:      ownerAddr,
 				Pagination: &query.PageRequest{Key: nextKey, Limit: 100},
 			})
@@ -340,7 +358,9 @@ func (c *ChainClient) GetSelfMiningLicenses(ctx context.Context, ownerAddr strin
 					return
 				}
 				defer func() { <-sem }()
-				resp, err := queryClient.LicenseDelegation(ctx, &minertypes.QueryLicenseDelegationRequest{LicenseId: id})
+				queryCtx, cancel := context.WithTimeout(ctx, licenseQueryTimeout)
+				defer cancel()
+				resp, err := queryClient.LicenseDelegation(queryCtx, &minertypes.QueryLicenseDelegationRequest{LicenseId: id})
 				if err == nil && resp == nil {
 					err = fmt.Errorf("empty license delegation response")
 				}
@@ -374,15 +394,7 @@ func (c *ChainClient) GetDelegatedLicenses(ctx context.Context, operatorAddr str
 	var nextKey []byte
 
 	for {
-		resp, err := queryWithEndpointRotation(ctx, c, func() (*minertypes.QueryDelegatedLicensesResponse, error) {
-			return c.queryClient.DelegatedLicenses(ctx, &minertypes.QueryDelegatedLicensesRequest{
-				Operator: operatorAddr,
-				Pagination: &query.PageRequest{
-					Key:   nextKey,
-					Limit: 1000,
-				},
-			})
-		})
+		resp, err := c.delegatedLicensesPage(ctx, operatorAddr, &query.PageRequest{Key: nextKey, Limit: 1000})
 		if err != nil {
 			return nil, fmt.Errorf("failed to query delegated licenses: %w", err)
 		}
@@ -398,41 +410,21 @@ func (c *ChainClient) GetDelegatedLicenses(ctx context.Context, operatorAddr str
 	return allLicenses, nil
 }
 
-// MonitorEpochs monitors for new epochs and sends them to a channel
-func (c *ChainClient) MonitorEpochs(ctx context.Context, epochChan chan<- *minertypes.QueryEpochResponse) error {
-	lastEpoch := uint64(0)
-	ticker := time.NewTicker(6 * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			epoch, err := c.GetCurrentEpoch(ctx)
-			if err != nil {
-				metricChainReachable.Set(0)
-				fmt.Printf("Error querying epoch: %v\n", err)
-				continue
-			}
-			metricChainReachable.Set(1)
-
-			// Epochs never go backwards on-chain, so a lower value means lastEpoch was bogus or the
-			// endpoint lags. Reset instead of stalling; processEpoch skips an epoch resent after a lag.
-			if epoch.Epoch < lastEpoch {
-				fmt.Printf("Epoch went backwards (%d -> %d); resetting epoch tracker\n", lastEpoch, epoch.Epoch)
-				lastEpoch = epoch.Epoch
-				continue
-			}
-
-			if epoch.Epoch > lastEpoch {
-				lastEpoch = epoch.Epoch
-				select {
-				case epochChan <- epoch:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-			}
-		}
+// HasDelegatedLicenses checks auto-mode readiness without downloading the snapshot.
+func (c *ChainClient) HasDelegatedLicenses(ctx context.Context, operator string) (bool, error) {
+	page, err := c.delegatedLicensesPage(ctx, operator, &query.PageRequest{Limit: 1})
+	if err != nil {
+		return false, err
 	}
+	return len(page.LicenseIds) != 0, nil
+}
+
+func (c *ChainClient) delegatedLicensesPage(ctx context.Context, operator string, pagination *query.PageRequest) (*minertypes.QueryDelegatedLicensesResponse, error) {
+	return queryWithEndpointRotation(ctx, c, func() (*minertypes.QueryDelegatedLicensesResponse, error) {
+		queryCtx, cancel := context.WithTimeout(ctx, licenseQueryTimeout)
+		defer cancel()
+		return c.queryClient.DelegatedLicenses(queryCtx, &minertypes.QueryDelegatedLicensesRequest{
+			Operator: operator, Pagination: pagination,
+		})
+	})
 }

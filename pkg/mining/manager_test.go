@@ -11,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/ProtonMail/go-ecvrf/ecvrf"
 	"github.com/stretchr/testify/assert"
@@ -41,11 +43,15 @@ func TestMain(m *testing.M) {
 type fakeChainClient struct {
 	currentEpoch      *minertypes.QueryEpochResponse
 	currentErr        error
+	getCurrentEpoch   func(context.Context) (*minertypes.QueryEpochResponse, error)
 	delegatedLicenses []uint64
 	delegatedErr      error
 	ownedLicenses     []uint64
 	submissions       [][]minertypes.WorkSubmission
 	mu                sync.Mutex
+	miningLicenses    func(context.Context, bool) ([]uint64, error)
+	miningEpochs      func(context.Context, bool, func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error
+	latestBlockTime   func(context.Context) (time.Time, error)
 }
 
 func (f *fakeChainClient) GetOwnerAddress() (sdk.AccAddress, error) {
@@ -60,7 +66,13 @@ func (f *fakeChainClient) GetLicenseMinerInfo(ctx context.Context, licenseID uin
 	return nil, nil
 }
 
-func (f *fakeChainClient) GetDelegatedLicenses(ctx context.Context, operator string) ([]uint64, error) {
+func (f *fakeChainClient) GetMiningLicenses(ctx context.Context, _ string, selfMining bool) ([]uint64, error) {
+	if f.miningLicenses != nil {
+		return f.miningLicenses(ctx, selfMining)
+	}
+	if selfMining {
+		return f.ownedLicenses, nil
+	}
 	if f.delegatedErr != nil {
 		return nil, f.delegatedErr
 	}
@@ -70,15 +82,12 @@ func (f *fakeChainClient) GetDelegatedLicenses(ctx context.Context, operator str
 	return []uint64{1}, nil
 }
 
-func (f *fakeChainClient) GetMiningLicenses(ctx context.Context, miner string, selfMining bool) ([]uint64, error) {
-	if selfMining {
-		return f.ownedLicenses, nil
-	}
-	return f.GetDelegatedLicenses(ctx, miner)
+func (f *fakeChainClient) MonitorMiningEpochs(ctx context.Context, selfMining bool, publish func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error {
+	return f.miningEpochs(ctx, selfMining, publish)
 }
 
-func (f *fakeChainClient) MonitorEpochs(ctx context.Context, epochChan chan<- *minertypes.QueryEpochResponse) error {
-	return nil
+func (f *fakeChainClient) LatestBlockTime(ctx context.Context) (time.Time, error) {
+	return f.latestBlockTime(ctx)
 }
 
 func (f *fakeChainClient) GetParams(ctx context.Context) (*minertypes.Params, error) {
@@ -94,6 +103,9 @@ func (f *fakeChainClient) BatchSubmitWork(ctx context.Context, workResults []min
 }
 
 func (f *fakeChainClient) GetCurrentEpoch(ctx context.Context) (*minertypes.QueryEpochResponse, error) {
+	if f.getCurrentEpoch != nil {
+		return f.getCurrentEpoch(ctx)
+	}
 	if f.currentErr != nil {
 		return nil, f.currentErr
 	}
@@ -110,6 +122,96 @@ func (f *fakeChainClient) GetChainID() string {
 
 func (f *fakeChainClient) Close() {}
 
+func TestStreamingMinerUsesEventLicenseSnapshots(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		startsBehind bool
+		catchesUp    bool
+		skipsAhead   bool
+	}{
+		{name: "gRPC at event epoch"},
+		{name: "gRPC catches up after event", startsBehind: true, catchesUp: true},
+		{name: "gRPC skips past event", startsBehind: true, skipsAhead: true},
+		{name: "gRPC stays behind", startsBehind: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				priv, err := ecvrf.GenerateKey(bytes.NewReader(make([]byte, 32)))
+				require.NoError(t, err)
+				t.Setenv(config.EnvVRFKey, hex.EncodeToString(priv.Bytes()))
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				var publish func(*minertypes.QueryEpochResponse, time.Time, []uint64)
+				var lookups uint64
+				var grpcEpoch atomic.Pointer[minertypes.QueryEpochResponse]
+				chainClient := &fakeChainClient{
+					getCurrentEpoch: func(context.Context) (*minertypes.QueryEpochResponse, error) {
+						return grpcEpoch.Load(), nil
+					},
+					miningLicenses: func(context.Context, bool) ([]uint64, error) {
+						atomic.AddUint64(&lookups, 1)
+						return nil, errors.New("unexpected mining license lookup")
+					},
+					miningEpochs: func(ctx context.Context, selfMining bool, update func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error {
+						if selfMining {
+							return errors.New("expected delegated mining")
+						}
+						publish = update
+						<-ctx.Done()
+						return ctx.Err()
+					},
+				}
+				manager, err := NewStreamingMinerManager(chainClient, false)
+				require.NoError(t, err)
+				done := make(chan error, 1)
+				go func() { done <- manager.Start(ctx) }()
+				synctest.Wait()
+				require.NotNil(t, publish)
+
+				for i, id := range []uint64{7, 8} {
+					epoch := &minertypes.QueryEpochResponse{
+						Epoch: uint64(100 + i), Seed: make([]byte, 32), Threshold: bytes.Repeat([]byte{0xff}, 32),
+					}
+					if tc.startsBehind {
+						previous := *epoch
+						previous.Epoch--
+						grpcEpoch.Store(&previous)
+					} else {
+						grpcEpoch.Store(epoch)
+					}
+					submissionsBefore := len(chainClient.submissions)
+					publish(epoch, time.Time{}, []uint64{id})
+					synctest.Wait()
+					if tc.startsBehind {
+						require.Len(t, chainClient.submissions, submissionsBefore)
+						switch {
+						case tc.catchesUp:
+							grpcEpoch.Store(epoch)
+						case tc.skipsAhead:
+							next := *epoch
+							next.Epoch++
+							grpcEpoch.Store(&next)
+						}
+						time.Sleep(15 * time.Second)
+						synctest.Wait()
+					}
+					if tc.startsBehind && !tc.catchesUp {
+						require.Len(t, chainClient.submissions, submissionsBefore)
+						require.Equal(t, []uint64{id}, manager.GetLicenses())
+						continue
+					}
+					require.Len(t, chainClient.submissions, submissionsBefore+1)
+					require.Equal(t, id, chainClient.submissions[submissionsBefore][0].LicenseId)
+				}
+				require.Zero(t, atomic.LoadUint64(&lookups))
+				cancel()
+				require.ErrorIs(t, <-done, context.Canceled)
+			})
+		})
+	}
+}
+
 func TestNewMinerManagerMiningLicenses(t *testing.T) {
 	priv, err := ecvrf.GenerateKey(rand.Reader)
 	require.NoError(t, err)
@@ -118,6 +220,7 @@ func TestNewMinerManagerMiningLicenses(t *testing.T) {
 		name             string
 		selfMining       bool
 		owned, delegated []uint64
+		initial          []uint64
 		want             []uint64
 		queryErr         error
 		wantErr          string
@@ -128,11 +231,12 @@ func TestNewMinerManagerMiningLicenses(t *testing.T) {
 		{name: "owned only", selfMining: true, owned: []uint64{1}, delegated: []uint64{}, want: []uint64{1}},
 		{name: "awaiting ownership", selfMining: true},
 		{name: "awaiting delegation", delegated: []uint64{}},
+		{name: "reuses startup licenses", initial: []uint64{3}, queryErr: errors.New("unexpected second lookup"), want: []uint64{3}},
 		{name: "query failure", queryErr: errors.New("rpc unavailable"), wantErr: "rpc unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeChainClient{ownedLicenses: tc.owned, delegatedLicenses: tc.delegated, delegatedErr: tc.queryErr}
-			manager, err := NewMinerManager(f, tc.selfMining)
+			manager, err := NewMinerManager(f, tc.selfMining, tc.initial...)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
 				return
@@ -264,6 +368,7 @@ func TestProcessEpochSplitsBatchesAtChainLimit(t *testing.T) {
 	manager := &MinerManager{
 		ownerAddr:   sdk.AccAddress([]byte("owner_addr____________")),
 		vrfPrivKey:  priv.Bytes(),
+		licenses:    chainClient.delegatedLicenses,
 		chainClient: chainClient,
 		stats:       &MiningStats{LicenseStats: make(map[uint64]*LicenseStats)},
 	}
@@ -282,50 +387,75 @@ func TestProcessEpochSplitsBatchesAtChainLimit(t *testing.T) {
 	assert.Len(t, seen, 501)
 }
 
-func TestProcessEpochRefreshesMiningLicenses(t *testing.T) {
+func TestSelfMiningSubmitsOnlyWithCaughtUpLicenseState(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		selfMining bool
-		owned      [][]uint64
-		delegated  []uint64
-		want       [][]uint64
+		name string
+		lag  time.Duration
+		want []uint64
 	}{
-		{name: "self mining after ownership changes", selfMining: true, owned: [][]uint64{{7}, {8}}, delegated: []uint64{}, want: [][]uint64{{7}, {8}}},
-		{name: "self mining excludes delegated", selfMining: true, owned: [][]uint64{{7}}, delegated: []uint64{8}, want: [][]uint64{{7}}},
-		{name: "operator mining excludes owned", owned: [][]uint64{{7}}, delegated: []uint64{8}, want: [][]uint64{{8}}},
+		{name: "skip stale snapshot before mining", lag: 31 * time.Second, want: []uint64{7, 8}},
+		{name: "check for a new tip before submission", want: []uint64{7}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			priv, err := ecvrf.GenerateKey(bytes.NewReader(make([]byte, 32)))
-			require.NoError(t, err)
-			chainClient := &fakeChainClient{delegatedLicenses: tc.delegated}
-			manager := &MinerManager{
-				ownerAddr:   sdk.AccAddress([]byte("owner_addr____________")),
-				vrfPrivKey:  priv.Bytes(),
-				chainClient: chainClient,
-				selfMining:  tc.selfMining,
-				stats:       &MiningStats{LicenseStats: make(map[uint64]*LicenseStats)},
-			}
-			for i, owned := range tc.owned {
-				chainClient.ownedLicenses = owned
-				chainClient.currentEpoch = &minertypes.QueryEpochResponse{
-					Epoch: uint64(100 + i), Seed: make([]byte, 32), Threshold: bytes.Repeat([]byte{0xff}, 32),
+			synctest.Test(t, func(t *testing.T) {
+				priv, err := ecvrf.GenerateKey(bytes.NewReader(make([]byte, 32)))
+				require.NoError(t, err)
+				t.Setenv(config.EnvVRFKey, hex.EncodeToString(priv.Bytes()))
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				epoch := &minertypes.QueryEpochResponse{
+					Epoch: 100, Seed: make([]byte, 32), Threshold: bytes.Repeat([]byte{0xff}, 32),
 				}
-				manager.processEpoch(context.Background(), chainClient.currentEpoch)
-			}
-			require.Len(t, chainClient.submissions, len(tc.want))
-			for i, batch := range chainClient.submissions {
-				var licenseIDs []uint64
-				for _, submission := range batch {
-					licenseIDs = append(licenseIDs, submission.LicenseId)
-					require.Equal(t, uint64(100+i), submission.Epoch)
+				blockTime := time.Now()
+				var publish func(*minertypes.QueryEpochResponse, time.Time, []uint64)
+				var tipChecks int
+				chainClient := &fakeChainClient{
+					currentEpoch: epoch,
+					miningEpochs: func(ctx context.Context, selfMining bool, update func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error {
+						if !selfMining {
+							return errors.New("expected self-mining")
+						}
+						publish = update
+						<-ctx.Done()
+						return ctx.Err()
+					},
+					latestBlockTime: func(context.Context) (time.Time, error) {
+						tipChecks++
+						if tipChecks == 1 {
+							return blockTime.Add(tc.lag), nil
+						}
+						return blockTime.Add(31 * time.Second), nil
+					},
 				}
-				require.ElementsMatch(t, tc.want[i], licenseIDs)
-			}
+				manager, err := NewStreamingMinerManager(chainClient, true)
+				require.NoError(t, err)
+				done := make(chan error, 1)
+				go func() { done <- manager.Start(ctx) }()
+				synctest.Wait()
+
+				require.NotNil(t, publish)
+				publish(epoch, blockTime, []uint64{7, 9})
+				synctest.Wait()
+				require.Empty(t, chainClient.submissions, "the license index is 31 seconds behind")
+				publish(epoch, blockTime.Add(time.Second), []uint64{7, 8})
+				time.Sleep(time.Second)
+				synctest.Wait()
+
+				require.Len(t, chainClient.submissions, 1)
+				var ids []uint64
+				for _, work := range chainClient.submissions[0] {
+					ids = append(ids, work.LicenseId)
+				}
+				require.ElementsMatch(t, tc.want, ids)
+				cancel()
+				require.ErrorIs(t, <-done, context.Canceled)
+			})
 		})
 	}
 }
 
-func TestProcessEpochFallsBackToQueuedEpochWhenCurrentEpochQueryFails(t *testing.T) {
+func TestProcessEpochFallsBackToRequestedEpochWhenCurrentEpochQueryFails(t *testing.T) {
 	priv, err := ecvrf.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	pub, err := priv.Public()

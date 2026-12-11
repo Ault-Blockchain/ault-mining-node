@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,8 +24,17 @@ import (
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
 
-// NewMinerManager creates a new miner manager for the owner
-func NewMinerManager(chainClient ChainClient, selfMining bool) (*MinerManager, error) {
+// NewMinerManager creates a miner, reusing licenses already fetched during startup when supplied.
+func NewMinerManager(chainClient ChainClient, selfMining bool, initialLicenses ...uint64) (*MinerManager, error) {
+	return newMinerManager(chainClient, selfMining, false, initialLicenses)
+}
+
+// NewStreamingMinerManager loads a license snapshot at the first streamed epoch.
+func NewStreamingMinerManager(chainClient ChainClient, selfMining bool) (*MinerManager, error) {
+	return newMinerManager(chainClient, selfMining, true, nil)
+}
+
+func newMinerManager(chainClient ChainClient, selfMining, streamLicenses bool, initialLicenses []uint64) (*MinerManager, error) {
 	// Load VRF key from environment variable
 	vrfPrivKey, vrfPubKey, err := loadVRFKeyFromEnv()
 	if err != nil {
@@ -43,12 +53,17 @@ func NewMinerManager(chainClient ChainClient, selfMining bool) (*MinerManager, e
 		mode = "self"
 	}
 	log.Printf("Mining mode: %s (use --self-mining to mine owned licenses)", mode)
-	licenses, err := chainClient.GetMiningLicenses(context.Background(), ownerAddr.String(), selfMining)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query mining licenses: %w", err)
+	licenses := slices.Clone(initialLicenses)
+	if licenses == nil && !streamLicenses {
+		licenses, err = chainClient.GetMiningLicenses(context.Background(), ownerAddr.String(), selfMining)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query mining licenses: %w", err)
+		}
 	}
-	if len(licenses) == 0 {
-		log.Printf("No mining licenses found for %s in %s mode; waiting for licenses", ownerAddr.String(), mode)
+	if streamLicenses {
+		log.Println("Waiting for a committed block before loading the mining license snapshot")
+	} else if len(licenses) == 0 {
+		log.Printf("No mining licenses found for %s in %s mode at startup", ownerAddr.String(), mode)
 	} else {
 		log.Printf("Auto-detected %d mining license(s)", len(licenses))
 	}
@@ -65,13 +80,14 @@ func NewMinerManager(chainClient ChainClient, selfMining bool) (*MinerManager, e
 	}
 
 	m := &MinerManager{
-		ownerAddr:   ownerAddr,
-		vrfPrivKey:  vrfPrivKey,
-		vrfPubKey:   vrfPubKey,
-		licenses:    licenses,
-		selfMining:  selfMining,
-		chainClient: chainClient,
-		stats:       stats,
+		ownerAddr:      ownerAddr,
+		vrfPrivKey:     vrfPrivKey,
+		vrfPubKey:      vrfPubKey,
+		licenses:       licenses,
+		selfMining:     selfMining,
+		chainClient:    chainClient,
+		stats:          stats,
+		streamLicenses: streamLicenses,
 	}
 
 	// Optional sanity: compare configured owner VRF key with chain state when present
@@ -124,24 +140,13 @@ func loadVRFKeyFromEnv() ([]byte, []byte, error) {
 
 // Start begins mining with all configured licenses
 func (m *MinerManager) Start(ctx context.Context) error {
-	log.Printf("Starting miner for owner %s with %d licenses", m.ownerAddr.String(), len(m.licenses))
+	log.Printf("Starting miner for owner %s with %d licenses", m.ownerAddr.String(), len(m.licenseSnapshot()))
 
 	// Expose operator address as info gauge for label joins in Prometheus/Grafana.
 	metricOperatorInfo.WithLabelValues(m.ownerAddr.String()).Set(1)
 
-	// Start monitoring epochs
-	epochChan := make(chan *minertypes.QueryEpochResponse, 1)
-	go m.chainClient.MonitorEpochs(ctx, epochChan)
-
-	// Main mining loop
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case epochInfo := <-epochChan:
-			m.processEpoch(ctx, epochInfo)
-		}
-	}
+	m.streamLicenses = true
+	return m.startStreaming(ctx)
 }
 
 // processEpoch processes a new epoch for all licenses
@@ -150,14 +155,16 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 	// the miner working on an epoch the chain has already passed.
 	currentEpoch, err := m.chainClient.GetCurrentEpoch(ctx)
 	if err != nil {
-		log.Printf("Failed to query current epoch before processing epoch %d; processing queued epoch: %v", epochInfo.Epoch, err)
+		log.Printf("Failed to query current epoch before processing epoch %d; processing requested epoch: %v", epochInfo.Epoch, err)
 	} else if currentEpoch.Epoch > epochInfo.Epoch {
 		log.Printf("Epoch advanced from %d to %d before processing; jumping to current epoch", epochInfo.Epoch, currentEpoch.Epoch)
 		epochInfo = currentEpoch
 	}
+	m.mineEpoch(ctx, epochInfo)
+}
 
-	// MonitorEpochs can resend an epoch (e.g. a lagging endpoint after a reset), and the jump above
-	// can land on one already processed. Skip it so VRF/PoW work isn't redone or resubmitted.
+func (m *MinerManager) mineEpoch(ctx context.Context, epochInfo *minertypes.QueryEpochResponse) {
+	// A reconnect can publish another snapshot for the same epoch.
 	if epochInfo.Epoch == atomic.LoadUint64(&m.stats.LastProcessedEpoch) {
 		log.Printf("Epoch %d already processed; skipping", epochInfo.Epoch)
 		return
@@ -169,12 +176,7 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 		log.Printf("Mining session started at epoch %d", epochInfo.Epoch)
 	}
 
-	eligibleLicenses, err := m.chainClient.GetMiningLicenses(ctx, m.ownerAddr.String(), m.selfMining)
-	if err != nil {
-		log.Printf("Failed to query eligible licenses: %v", err)
-		return
-	}
-
+	eligibleLicenses := m.licenseSnapshot()
 	if len(eligibleLicenses) == 0 {
 		log.Printf("No eligible licenses for epoch %d", epochInfo.Epoch)
 		return
@@ -223,13 +225,8 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 
 		// When batch is full, submit immediately
 		if len(currentBatch) >= batchSize {
-			// Check if epoch is still valid before submitting
 			if !epochExpired {
-				currentEpoch, err := m.chainClient.GetCurrentEpoch(ctx)
-				if err == nil && currentEpoch.Epoch != epochInfo.Epoch {
-					log.Printf("⏰ Epoch %d expired (current: %d), skipping remaining batches", epochInfo.Epoch, currentEpoch.Epoch)
-					epochExpired = true
-				}
+				epochExpired = !m.canSubmitEpoch(ctx, epochInfo.Epoch)
 			}
 
 			if epochExpired {
@@ -245,16 +242,10 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 	}
 
 	// Submit remaining results (if epoch not expired)
-	if len(currentBatch) > 0 && !epochExpired {
-		// Final check before last batch
-		currentEpoch, err := m.chainClient.GetCurrentEpoch(ctx)
-		if err == nil && currentEpoch.Epoch != epochInfo.Epoch {
-			log.Printf("⏰ Epoch %d expired (current: %d), skipping final batch", epochInfo.Epoch, currentEpoch.Epoch)
-		} else {
-			batchNum++
-			log.Printf("📦 Submitting final batch %d (%d submissions)...", batchNum, len(currentBatch))
-			m.submitBatchWork(ctx, currentBatch)
-		}
+	if len(currentBatch) > 0 && !epochExpired && m.canSubmitEpoch(ctx, epochInfo.Epoch) {
+		batchNum++
+		log.Printf("📦 Submitting final batch %d (%d submissions)...", batchNum, len(currentBatch))
+		m.submitBatchWork(ctx, currentBatch)
 	}
 
 	if totalWins > 0 {
@@ -265,6 +256,41 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 
 	// Update last processed epoch
 	atomic.StoreUint64(&m.stats.LastProcessedEpoch, epochInfo.Epoch)
+}
+
+func (m *MinerManager) canSubmitEpoch(ctx context.Context, epoch uint64) bool {
+	queryCtx := ctx
+	if m.streamLicenses {
+		var cancel context.CancelFunc
+		queryCtx, cancel = context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+	}
+
+	current, err := m.chainClient.GetCurrentEpoch(queryCtx)
+	if err != nil {
+		return ctx.Err() == nil
+	}
+
+	// A committed block can reach the WebSocket before the gRPC node sees it.
+	if m.streamLicenses && current.Epoch < epoch {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for err != nil || current.Epoch < epoch {
+			select {
+			case <-queryCtx.Done():
+				log.Printf("Timed out waiting for gRPC to reach epoch %d", epoch)
+				return false
+			case <-ticker.C:
+				current, err = m.chainClient.GetCurrentEpoch(queryCtx)
+			}
+		}
+	}
+
+	if current.Epoch != epoch {
+		log.Printf("Skipping remaining batches for epoch %d (current: %d)", epoch, current.Epoch)
+		return false
+	}
+	return ctx.Err() == nil
 }
 
 // processLicenseForBatch processes mining for a single license and returns result if won
@@ -353,6 +379,13 @@ func (m *MinerManager) GetVRFPubKey() []byte {
 
 // GetLicenses returns the list of licenses
 func (m *MinerManager) GetLicenses() []uint64 {
+	return slices.Clone(m.licenseSnapshot())
+}
+
+// Published license slices are immutable. Each epoch keeps its snapshot for its entire run.
+func (m *MinerManager) licenseSnapshot() []uint64 {
+	m.licensesMu.RLock()
+	defer m.licensesMu.RUnlock()
 	return m.licenses
 }
 
@@ -369,6 +402,26 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 
 	// Validate all results are from the same epoch (should always be true given our collection logic)
 	expectedEpoch := workResults[0].Epoch
+	if m.selfMining && m.streamLicenses {
+		licenses, ready := m.waitForIndexedLicenses(ctx, expectedEpoch)
+		if !ready {
+			return
+		}
+		eligible := make(map[uint64]struct{}, len(licenses))
+		for _, id := range licenses {
+			eligible[id] = struct{}{}
+		}
+		validResults := workResults[:0]
+		for _, result := range workResults {
+			if _, ok := eligible[result.LicenseId]; ok {
+				validResults = append(validResults, result)
+			}
+		}
+		workResults = validResults
+		if len(workResults) == 0 {
+			return
+		}
+	}
 	for i, result := range workResults {
 		if result.Epoch != expectedEpoch {
 			log.Printf("⚠️  Warning: Mixed epochs in batch (result %d has epoch %d, expected %d)", i, result.Epoch, expectedEpoch)
@@ -383,6 +436,8 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 		if strings.Contains(err.Error(), "duplicate") {
 			log.Printf("💡 Some licenses may have already submitted for this epoch")
 			reason = "duplicate"
+		} else if strings.Contains(err.Error(), "not the authorized miner for license") || strings.Contains(err.Error(), ": license not found") {
+			reason = "not_eligible"
 		} else if strings.Contains(err.Error(), "not eligible") {
 			log.Printf("💡 Some licenses may be quarantined or not properly configured")
 			reason = "not_eligible"
