@@ -21,6 +21,11 @@ import (
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
 
+const (
+	maxMiningReplayBlocks = 256
+	miningReplayTimeout   = 15 * time.Second
+)
+
 type miningEventCache interface {
 	advanceEpoch()
 	applyEvents([]abci.Event) error
@@ -114,15 +119,14 @@ func (c *ChainClient) monitorMiningBlocks(ctx context.Context, endpoint string, 
 			}
 			previousEpoch := state.epoch
 			// Subscription delivery can lose events during reconnects or under load.
-			for missing := state.height + 1; state.height > 0 && missing < height; missing++ {
-				queryCtx, cancel := context.WithTimeout(ctx, licenseQueryTimeout)
-				results, err := rpc.BlockResults(queryCtx, &missing)
-				cancel()
-				if err != nil || results == nil || results.Height != missing {
+			if gap := height - state.height - 1; state.height > 0 && gap > 0 {
+				if gap > maxMiningReplayBlocks {
+					log.Printf("Discarding mining license snapshot after missing %d blocks", gap)
 					*state = miningEpochState{}
-					return fmt.Errorf("could not recover block %d: %v", missing, err)
-				}
-				if err := c.applyMiningBlock(ctx, selfMining, state, results); err != nil {
+					if selfMining {
+						publish(nil, time.Time{}, nil)
+					}
+				} else if err := c.replayMiningBlocks(ctx, rpc, selfMining, state, height); err != nil {
 					*state = miningEpochState{}
 					return err
 				}
@@ -139,6 +143,26 @@ func (c *ChainClient) monitorMiningBlocks(ctx context.Context, endpoint string, 
 			}
 		}
 	}
+}
+
+func (c *ChainClient) replayMiningBlocks(ctx context.Context, rpc *cmthttp.HTTP, selfMining bool, state *miningEpochState, height int64) error {
+	ctx, cancel := context.WithTimeout(ctx, miningReplayTimeout)
+	defer cancel()
+	for missing := state.height + 1; missing < height; missing++ {
+		queryCtx, cancel := context.WithTimeout(ctx, licenseQueryTimeout)
+		results, err := rpc.BlockResults(queryCtx, &missing)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("could not recover block %d: %w", missing, err)
+		}
+		if results == nil || results.Height != missing {
+			return fmt.Errorf("unexpected block results for height %d", missing)
+		}
+		if err := c.applyMiningBlock(ctx, selfMining, state, results); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, state *miningEpochState, block *ctypes.ResultBlockResults) error {

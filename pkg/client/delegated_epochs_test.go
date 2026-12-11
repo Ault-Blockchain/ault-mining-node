@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -226,8 +227,19 @@ func TestDelegatedBlockSubscriptionFailsOverAfterStalledHandshake(t *testing.T) 
 }
 
 func TestSelfMiningStreamReplaysMissingBlocksBeforePublishing(t *testing.T) {
+	testSelfMiningStreamGap(t, 1, false, []uint64{2, 3, 6, 8, 9})
+}
+
+func TestSelfMiningStreamRebuildsAtBoundaryAfterLargeGap(t *testing.T) {
+	testSelfMiningStreamGap(t, 1000, true, []uint64{2, 3, 6, 8})
+}
+
+func testSelfMiningStreamGap(t *testing.T, gap int64, rebuild bool, wantLicenses []uint64) {
+	t.Helper()
 	const chainID = "ault-test"
 	const blockQuery = "tm.event='NewBlock'"
+	const firstHeight = 10
+	tipHeight := firstHeight + gap + 1
 	query := &selfMiningBootstrapQuery{}
 	c := &ChainClient{
 		address: make([]byte, 20), chainID: chainID, grpcEndpoints: []grpcEndpointConfig{{}},
@@ -235,17 +247,20 @@ func TestSelfMiningStreamReplaysMissingBlocksBeforePublishing(t *testing.T) {
 	}
 	baseTime := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	tipTime := baseTime.Add(2 * time.Second)
-	epochEvent := abci.Event{Type: minertypes.EventTypeEpochStart, Attributes: []abci.EventAttribute{
-		{Key: minertypes.AttributeKeyEpoch, Value: "100"},
-		{Key: minertypes.AttributeKeySeed, Value: strings.Repeat("ab", 32)},
-		{Key: minertypes.AttributeKeyThreshold, Value: strings.Repeat("ff", 32)},
-	}}
+	epochEvent := func(epoch string) abci.Event {
+		return abci.Event{Type: minertypes.EventTypeEpochStart, Attributes: []abci.EventAttribute{
+			{Key: minertypes.AttributeKeyEpoch, Value: epoch},
+			{Key: minertypes.AttributeKeySeed, Value: strings.Repeat("ab", 32)},
+			{Key: minertypes.AttributeKeyThreshold, Value: strings.Repeat("ff", 32)},
+		}}
+	}
 	mint := abci.Event{Type: licensetypes.EventTypeMintLicense, Attributes: []abci.EventAttribute{
 		{Key: licensetypes.AttributeKeyTo, Value: c.address.String()},
 		{Key: licensetypes.AttributeKeyID, Value: "9"},
 	}}
 
 	serverErr := make(chan error, 1)
+	var blockRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req rpctypes.RPCRequest
 		if r.URL.Path != "/websocket" {
@@ -258,11 +273,16 @@ func TestSelfMiningStreamReplaysMissingBlocksBeforePublishing(t *testing.T) {
 			case "status":
 				response = rpctypes.NewRPCSuccessResponse(req.ID, &ctypes.ResultStatus{
 					NodeInfo: p2p.DefaultNodeInfo{Network: chainID},
-					SyncInfo: ctypes.SyncInfo{LatestBlockHeight: 12, LatestBlockTime: tipTime},
+					SyncInfo: ctypes.SyncInfo{LatestBlockHeight: tipHeight, LatestBlockTime: tipTime},
 				})
 			case "block_results":
+				blockRequests.Add(1)
+				if rebuild {
+					http.Error(w, "unexpected historical block request", http.StatusBadRequest)
+					return
+				}
 				response = rpctypes.NewRPCSuccessResponse(req.ID, &ctypes.ResultBlockResults{
-					Height: 11, TxsResults: []*abci.ExecTxResult{{Events: []abci.Event{mint}}},
+					Height: firstHeight + 1, TxsResults: []*abci.ExecTxResult{{Events: []abci.Event{mint}}},
 				})
 			default:
 				http.Error(w, req.Method, http.StatusBadRequest)
@@ -284,10 +304,13 @@ func TestSelfMiningStreamReplaysMissingBlocksBeforePublishing(t *testing.T) {
 		}
 		updates := []cmttypes.EventDataNewBlock{
 			{
-				Block:               &cmttypes.Block{Header: cmttypes.Header{ChainID: chainID, Height: 10, Time: baseTime}},
-				ResultFinalizeBlock: abci.ResponseFinalizeBlock{Events: []abci.Event{epochEvent}},
+				Block:               &cmttypes.Block{Header: cmttypes.Header{ChainID: chainID, Height: firstHeight, Time: baseTime}},
+				ResultFinalizeBlock: abci.ResponseFinalizeBlock{Events: []abci.Event{epochEvent("100")}},
 			},
-			{Block: &cmttypes.Block{Header: cmttypes.Header{ChainID: chainID, Height: 12, Time: tipTime}}},
+			{Block: &cmttypes.Block{Header: cmttypes.Header{ChainID: chainID, Height: tipHeight, Time: tipTime}}},
+		}
+		if rebuild {
+			updates[1].ResultFinalizeBlock.Events = []abci.Event{epochEvent("101")}
 		}
 		for _, block := range updates {
 			event := &ctypes.ResultEvent{Query: blockQuery, Data: block}
@@ -325,7 +348,7 @@ func TestSelfMiningStreamReplaysMissingBlocksBeforePublishing(t *testing.T) {
 	select {
 	case got := <-published:
 		require.Equal(t, tipTime, got.blockTime)
-		require.ElementsMatch(t, []uint64{2, 3, 6, 8, 9}, got.licenses)
+		require.ElementsMatch(t, wantLicenses, got.licenses)
 	case err := <-serverErr:
 		t.Fatal(err)
 	case <-ctx.Done():
@@ -333,4 +356,10 @@ func TestSelfMiningStreamReplaysMissingBlocksBeforePublishing(t *testing.T) {
 	}
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
+	if rebuild {
+		require.Zero(t, blockRequests.Load())
+		require.Contains(t, query.heights, fmt.Sprint(tipHeight))
+	} else {
+		require.EqualValues(t, 1, blockRequests.Load())
+	}
 }
