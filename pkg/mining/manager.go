@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,8 +24,8 @@ import (
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
 
-// NewMinerManager creates a new miner manager for the owner
-func NewMinerManager(chainClient ChainClient, selfMining bool) (*MinerManager, error) {
+// NewMinerManager creates a miner, reusing licenses already fetched during startup when supplied.
+func NewMinerManager(chainClient ChainClient, selfMining bool, initialLicenses ...uint64) (*MinerManager, error) {
 	// Load VRF key from environment variable
 	vrfPrivKey, vrfPubKey, err := loadVRFKeyFromEnv()
 	if err != nil {
@@ -43,12 +44,15 @@ func NewMinerManager(chainClient ChainClient, selfMining bool) (*MinerManager, e
 		mode = "self"
 	}
 	log.Printf("Mining mode: %s (use --self-mining to mine owned licenses)", mode)
-	licenses, err := chainClient.GetMiningLicenses(context.Background(), ownerAddr.String(), selfMining)
-	if err != nil {
-		return nil, fmt.Errorf("failed to query mining licenses: %w", err)
+	licenses := slices.Clone(initialLicenses)
+	if licenses == nil {
+		licenses, err = chainClient.GetMiningLicenses(context.Background(), ownerAddr.String(), selfMining)
+		if err != nil {
+			return nil, fmt.Errorf("failed to query mining licenses: %w", err)
+		}
 	}
 	if len(licenses) == 0 {
-		log.Printf("No mining licenses found for %s in %s mode; waiting for licenses", ownerAddr.String(), mode)
+		log.Printf("No mining licenses found for %s in %s mode at startup", ownerAddr.String(), mode)
 	} else {
 		log.Printf("Auto-detected %d mining license(s)", len(licenses))
 	}
@@ -124,7 +128,7 @@ func loadVRFKeyFromEnv() ([]byte, []byte, error) {
 
 // Start begins mining with all configured licenses
 func (m *MinerManager) Start(ctx context.Context) error {
-	log.Printf("Starting miner for owner %s with %d licenses", m.ownerAddr.String(), len(m.licenses))
+	log.Printf("Starting miner for owner %s with %d licenses", m.ownerAddr.String(), len(m.licenseSnapshot()))
 
 	// Expose operator address as info gauge for label joins in Prometheus/Grafana.
 	metricOperatorInfo.WithLabelValues(m.ownerAddr.String()).Set(1)
@@ -142,6 +146,33 @@ func (m *MinerManager) Start(ctx context.Context) error {
 			m.processEpoch(ctx, epochInfo)
 		}
 	}
+}
+
+// refreshLicenses starts at most one background lookup after a license rejection.
+func (m *MinerManager) refreshLicenses(ctx context.Context) {
+	m.licensesMu.Lock()
+	if m.refreshingLicenses || ctx.Err() != nil {
+		m.licensesMu.Unlock()
+		return
+	}
+	m.refreshingLicenses = true
+	m.licensesMu.Unlock()
+
+	go func() {
+		licenses, err := m.chainClient.GetMiningLicenses(ctx, m.ownerAddr.String(), m.selfMining)
+
+		m.licensesMu.Lock()
+		defer m.licensesMu.Unlock()
+		m.refreshingLicenses = false
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			log.Printf("Failed to refresh mining licenses: %v", err)
+			return
+		}
+		m.licenses = licenses
+	}()
 }
 
 // processEpoch processes a new epoch for all licenses
@@ -169,12 +200,7 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 		log.Printf("Mining session started at epoch %d", epochInfo.Epoch)
 	}
 
-	eligibleLicenses, err := m.chainClient.GetMiningLicenses(ctx, m.ownerAddr.String(), m.selfMining)
-	if err != nil {
-		log.Printf("Failed to query eligible licenses: %v", err)
-		return
-	}
-
+	eligibleLicenses := m.licenseSnapshot()
 	if len(eligibleLicenses) == 0 {
 		log.Printf("No eligible licenses for epoch %d", epochInfo.Epoch)
 		return
@@ -353,6 +379,13 @@ func (m *MinerManager) GetVRFPubKey() []byte {
 
 // GetLicenses returns the list of licenses
 func (m *MinerManager) GetLicenses() []uint64 {
+	return slices.Clone(m.licenseSnapshot())
+}
+
+// Published license slices are immutable. Each epoch keeps its snapshot for its entire run.
+func (m *MinerManager) licenseSnapshot() []uint64 {
+	m.licensesMu.RLock()
+	defer m.licensesMu.RUnlock()
 	return m.licenses
 }
 
@@ -383,6 +416,9 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 		if strings.Contains(err.Error(), "duplicate") {
 			log.Printf("💡 Some licenses may have already submitted for this epoch")
 			reason = "duplicate"
+		} else if strings.Contains(err.Error(), "not the authorized miner for license") || strings.Contains(err.Error(), ": license not found") {
+			m.refreshLicenses(ctx)
+			reason = "not_eligible"
 		} else if strings.Contains(err.Error(), "not eligible") {
 			log.Printf("💡 Some licenses may be quarantined or not properly configured")
 			reason = "not_eligible"

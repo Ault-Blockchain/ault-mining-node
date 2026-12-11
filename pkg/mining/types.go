@@ -2,6 +2,7 @@ package mining
 
 import (
 	"context"
+	"sync"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 
@@ -13,10 +14,13 @@ type MinerManager struct {
 	ownerAddr   sdk.AccAddress
 	vrfPrivKey  []byte // ecvrf private key bytes
 	vrfPubKey   []byte // ecvrf public key bytes (32 bytes)
+	licensesMu  sync.RWMutex
 	licenses    []uint64
 	selfMining  bool
 	chainClient ChainClient
 	stats       *MiningStats
+
+	refreshingLicenses bool // guarded by licensesMu
 }
 
 // ChainClient defines the interface for chain interactions

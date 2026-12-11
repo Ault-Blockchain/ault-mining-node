@@ -501,7 +501,7 @@ func mineCmd() *cobra.Command {
 
 					// VRF registered + licenses exist = ready to mine
 					log.Println("Initializing miner...")
-					manager, err := mining.NewMinerManager(chainClient, selfMining)
+					manager, err := mining.NewMinerManager(chainClient, selfMining, licenses...)
 					if err != nil {
 						log.Printf("Failed to create miner manager: %v (will retry)", err)
 						time.Sleep(30 * time.Second)
