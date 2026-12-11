@@ -145,51 +145,8 @@ func (m *MinerManager) Start(ctx context.Context) error {
 	// Expose operator address as info gauge for label joins in Prometheus/Grafana.
 	metricOperatorInfo.WithLabelValues(m.ownerAddr.String()).Set(1)
 
-	if m.selfMining || m.streamLicenses {
-		m.streamLicenses = true
-		return m.startStreaming(ctx)
-	}
-
-	// Start monitoring epochs
-	epochChan := make(chan *minertypes.QueryEpochResponse, 1)
-	go m.chainClient.MonitorEpochs(ctx, epochChan)
-
-	// Main mining loop
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case epochInfo := <-epochChan:
-			m.processEpoch(ctx, epochInfo)
-		}
-	}
-}
-
-// refreshLicenses starts a background lookup if one is not already running.
-func (m *MinerManager) refreshLicenses(ctx context.Context) {
-	m.licensesMu.Lock()
-	if m.refreshingLicenses || ctx.Err() != nil {
-		m.licensesMu.Unlock()
-		return
-	}
-	m.refreshingLicenses = true
-	m.licensesMu.Unlock()
-
-	go func() {
-		licenses, err := m.chainClient.GetMiningLicenses(ctx, m.ownerAddr.String(), m.selfMining)
-
-		m.licensesMu.Lock()
-		defer m.licensesMu.Unlock()
-		m.refreshingLicenses = false
-		if ctx.Err() != nil {
-			return
-		}
-		if err != nil {
-			log.Printf("Failed to refresh mining licenses: %v", err)
-			return
-		}
-		m.licenses = licenses
-	}()
+	m.streamLicenses = true
+	return m.startStreaming(ctx)
 }
 
 // processEpoch processes a new epoch for all licenses
@@ -198,7 +155,7 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 	// the miner working on an epoch the chain has already passed.
 	currentEpoch, err := m.chainClient.GetCurrentEpoch(ctx)
 	if err != nil {
-		log.Printf("Failed to query current epoch before processing epoch %d; processing queued epoch: %v", epochInfo.Epoch, err)
+		log.Printf("Failed to query current epoch before processing epoch %d; processing requested epoch: %v", epochInfo.Epoch, err)
 	} else if currentEpoch.Epoch > epochInfo.Epoch {
 		log.Printf("Epoch advanced from %d to %d before processing; jumping to current epoch", epochInfo.Epoch, currentEpoch.Epoch)
 		epochInfo = currentEpoch
@@ -207,8 +164,7 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 }
 
 func (m *MinerManager) mineEpoch(ctx context.Context, epochInfo *minertypes.QueryEpochResponse) {
-	// MonitorEpochs can resend an epoch (e.g. a lagging endpoint after a reset), and the jump above
-	// can land on one already processed. Skip it so VRF/PoW work isn't redone or resubmitted.
+	// A reconnect can publish another snapshot for the same epoch.
 	if epochInfo.Epoch == atomic.LoadUint64(&m.stats.LastProcessedEpoch) {
 		log.Printf("Epoch %d already processed; skipping", epochInfo.Epoch)
 		return
@@ -481,9 +437,6 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 			log.Printf("💡 Some licenses may have already submitted for this epoch")
 			reason = "duplicate"
 		} else if strings.Contains(err.Error(), "not the authorized miner for license") || strings.Contains(err.Error(), ": license not found") {
-			if !m.streamLicenses {
-				m.refreshLicenses(ctx)
-			}
 			reason = "not_eligible"
 		} else if strings.Contains(err.Error(), "not eligible") {
 			log.Printf("💡 Some licenses may be quarantined or not properly configured")

@@ -50,8 +50,6 @@ type fakeChainClient struct {
 	submissions       [][]minertypes.WorkSubmission
 	mu                sync.Mutex
 	miningLicenses    func(context.Context, bool) ([]uint64, error)
-	epochChan         chan<- *minertypes.QueryEpochResponse
-	submitErr         error
 	miningEpochs      func(context.Context, bool, func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error
 	latestBlockTime   func(context.Context) (time.Time, error)
 }
@@ -84,11 +82,6 @@ func (f *fakeChainClient) GetMiningLicenses(ctx context.Context, _ string, selfM
 	return []uint64{1}, nil
 }
 
-func (f *fakeChainClient) MonitorEpochs(ctx context.Context, epochChan chan<- *minertypes.QueryEpochResponse) error {
-	f.epochChan = epochChan
-	return nil
-}
-
 func (f *fakeChainClient) MonitorMiningEpochs(ctx context.Context, selfMining bool, publish func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error {
 	return f.miningEpochs(ctx, selfMining, publish)
 }
@@ -106,9 +99,6 @@ func (f *fakeChainClient) BatchSubmitWork(ctx context.Context, workResults []min
 	defer f.mu.Unlock()
 	copied := append([]minertypes.WorkSubmission(nil), workResults...)
 	f.submissions = append(f.submissions, copied)
-	if f.submitErr != nil {
-		return "", f.submitErr
-	}
 	return "txhash", nil
 }
 
@@ -438,7 +428,7 @@ func TestSelfMiningSubmitsOnlyWithCaughtUpLicenseState(t *testing.T) {
 						return blockTime.Add(31 * time.Second), nil
 					},
 				}
-				manager, err := NewMinerManager(chainClient, true)
+				manager, err := NewStreamingMinerManager(chainClient, true)
 				require.NoError(t, err)
 				done := make(chan error, 1)
 				go func() { done <- manager.Start(ctx) }()
@@ -465,99 +455,7 @@ func TestSelfMiningSubmitsOnlyWithCaughtUpLicenseState(t *testing.T) {
 	}
 }
 
-func TestStartRefreshesLicensesAfterSubmissionRejection(t *testing.T) {
-	unauthorized := errors.New("tx failed code=17: submission 0 (license 7, epoch 101): submitter cosmos1... is not the authorized miner for license 7: unauthorized: not license owner")
-	for _, tc := range []struct {
-		name       string
-		submitErr  error
-		refreshed  []uint64
-		refreshErr error
-		want       []uint64
-		noRefresh  bool
-	}{
-		{name: "delegation changes", submitErr: unauthorized, refreshed: []uint64{8}, want: []uint64{8}},
-		{name: "failed refresh keeps licenses", submitErr: unauthorized, refreshErr: errors.New("license query unavailable"), want: []uint64{7}},
-		{name: "empty refresh clears licenses", submitErr: errors.New("transaction failed with code 2: submission 0 (license 7, epoch 101): license not found")},
-		{name: "sequence mismatch keeps cache without refreshing", submitErr: errors.New("sequence mismatch (expected 41, got 40)"), want: []uint64{7}, noRefresh: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				priv, err := ecvrf.GenerateKey(bytes.NewReader(make([]byte, 32)))
-				require.NoError(t, err)
-				t.Setenv(config.EnvVRFKey, hex.EncodeToString(priv.Bytes()))
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
-				releaseRefresh := make(chan struct{})
-				var lookupCount uint64
-				chainClient := &fakeChainClient{
-					miningLicenses: func(ctx context.Context, selfMining bool) ([]uint64, error) {
-						if selfMining {
-							return nil, errors.New("unexpected mining mode")
-						}
-						if atomic.AddUint64(&lookupCount, 1) == 1 {
-							return []uint64{7}, nil
-						}
-						select {
-						case <-releaseRefresh:
-							return tc.refreshed, tc.refreshErr
-						case <-ctx.Done():
-							return nil, ctx.Err()
-						}
-					},
-				}
-				manager, err := NewMinerManager(chainClient, false)
-				require.NoError(t, err)
-				done := make(chan error, 1)
-				go func() { done <- manager.Start(ctx) }()
-				synctest.Wait()
-
-				sendEpoch := func(epoch uint64) {
-					chainClient.currentEpoch = &minertypes.QueryEpochResponse{
-						Epoch: epoch, Seed: make([]byte, 32), Threshold: bytes.Repeat([]byte{0xff}, 32),
-					}
-					chainClient.epochChan <- chainClient.currentEpoch
-					synctest.Wait()
-				}
-				sendEpoch(100)
-				require.Len(t, chainClient.submissions, 1, "first epoch must use startup licenses without querying again")
-				require.Equal(t, uint64(7), chainClient.submissions[0][0].LicenseId)
-
-				time.Sleep(10 * time.Second)
-				synctest.Wait()
-				require.Equal(t, uint64(1), atomic.LoadUint64(&lookupCount), "successful submissions should keep using the cache between refreshes")
-
-				chainClient.submitErr = tc.submitErr
-				sendEpoch(101)
-				if tc.noRefresh {
-					require.Equal(t, uint64(1), atomic.LoadUint64(&lookupCount))
-					require.Equal(t, tc.want, manager.GetLicenses())
-					return
-				}
-				require.Equal(t, uint64(2), atomic.LoadUint64(&lookupCount), "background refresh should follow a license rejection")
-				sendEpoch(102)
-				require.Len(t, chainClient.submissions, 3, "mining must continue while the refresh is blocked")
-				require.Equal(t, uint64(7), chainClient.submissions[2][0].LicenseId)
-				require.Equal(t, uint64(2), atomic.LoadUint64(&lookupCount), "failures during an active refresh should coalesce")
-
-				close(releaseRefresh)
-				synctest.Wait()
-				chainClient.submitErr = nil
-				sendEpoch(103)
-				require.Equal(t, uint64(len(tc.want)+3), manager.GetStats().TotalAttempts)
-				require.Equal(t, uint64(2), atomic.LoadUint64(&lookupCount), "finishing a refresh should not start another lookup")
-				assert.ElementsMatch(t, tc.want, manager.GetLicenses())
-				if len(tc.want) != 0 {
-					require.Len(t, chainClient.submissions, 4)
-					assert.Equal(t, tc.want[0], chainClient.submissions[3][0].LicenseId)
-				}
-				cancel()
-				require.ErrorIs(t, <-done, context.Canceled)
-			})
-		})
-	}
-}
-
-func TestProcessEpochFallsBackToQueuedEpochWhenCurrentEpochQueryFails(t *testing.T) {
+func TestProcessEpochFallsBackToRequestedEpochWhenCurrentEpochQueryFails(t *testing.T) {
 	priv, err := ecvrf.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	pub, err := priv.Public()
