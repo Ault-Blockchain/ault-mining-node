@@ -138,6 +138,8 @@ func loadVRFKeyFromEnv() ([]byte, []byte, error) {
 	return pk.Bytes(), pubKeyBytes, nil
 }
 
+const selfMiningLicenseRefreshInterval = time.Minute
+
 // Start begins mining with all configured licenses
 func (m *MinerManager) Start(ctx context.Context) error {
 	log.Printf("Starting miner for owner %s with %d licenses", m.ownerAddr.String(), len(m.licenseSnapshot()))
@@ -149,6 +151,13 @@ func (m *MinerManager) Start(ctx context.Context) error {
 		return m.startDelegated(ctx)
 	}
 
+	var refreshTick <-chan time.Time
+	if m.selfMining {
+		ticker := time.NewTicker(selfMiningLicenseRefreshInterval)
+		defer ticker.Stop()
+		refreshTick = ticker.C
+	}
+
 	// Start monitoring epochs
 	epochChan := make(chan *minertypes.QueryEpochResponse, 1)
 	go m.chainClient.MonitorEpochs(ctx, epochChan)
@@ -158,13 +167,15 @@ func (m *MinerManager) Start(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-refreshTick:
+			m.refreshLicenses(ctx)
 		case epochInfo := <-epochChan:
 			m.processEpoch(ctx, epochInfo)
 		}
 	}
 }
 
-// refreshLicenses starts at most one background lookup after a license rejection.
+// refreshLicenses starts a background lookup if one is not already running.
 func (m *MinerManager) refreshLicenses(ctx context.Context) {
 	m.licensesMu.Lock()
 	if m.refreshingLicenses || ctx.Err() != nil {

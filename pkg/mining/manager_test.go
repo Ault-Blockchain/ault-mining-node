@@ -346,6 +346,59 @@ func TestProcessEpochSplitsBatchesAtChainLimit(t *testing.T) {
 	assert.Len(t, seen, 501)
 }
 
+func TestSelfMiningRefreshesLicensesWithoutRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		initial []uint64
+		want    []uint64
+	}{
+		{name: "empty startup cache", want: []uint64{8}},
+		{name: "existing licenses still accepted", initial: []uint64{7}, want: []uint64{7, 8}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				priv, err := ecvrf.GenerateKey(bytes.NewReader(make([]byte, 32)))
+				require.NoError(t, err)
+				t.Setenv(config.EnvVRFKey, hex.EncodeToString(priv.Bytes()))
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				var licensesChanged atomic.Bool
+				chainClient := &fakeChainClient{miningLicenses: func(context.Context, bool) ([]uint64, error) {
+					if licensesChanged.Load() {
+						return tc.want, nil
+					}
+					return tc.initial, nil
+				}}
+				manager, err := NewMinerManager(chainClient, true)
+				require.NoError(t, err)
+				done := make(chan error, 1)
+				go func() { done <- manager.Start(ctx) }()
+				synctest.Wait()
+
+				licensesChanged.Store(true)
+				time.Sleep(2 * time.Minute)
+				synctest.Wait()
+				epoch := &minertypes.QueryEpochResponse{
+					Epoch: 100, Seed: make([]byte, 32), Threshold: bytes.Repeat([]byte{0xff}, 32),
+				}
+				chainClient.currentEpoch = epoch
+				chainClient.epochChan <- epoch
+				synctest.Wait()
+
+				require.Len(t, chainClient.submissions, 1)
+				var ids []uint64
+				for _, work := range chainClient.submissions[0] {
+					ids = append(ids, work.LicenseId)
+				}
+				require.ElementsMatch(t, tc.want, ids)
+				cancel()
+				require.ErrorIs(t, <-done, context.Canceled)
+			})
+		})
+	}
+}
+
 func TestStartRefreshesLicensesAfterSubmissionRejection(t *testing.T) {
 	unauthorized := errors.New("tx failed code=17: submission 0 (license 7, epoch 101): submitter cosmos1... is not the authorized miner for license 7: unauthorized: not license owner")
 	for _, tc := range []struct {
@@ -405,9 +458,9 @@ func TestStartRefreshesLicensesAfterSubmissionRejection(t *testing.T) {
 				require.Len(t, chainClient.submissions, 1, "first epoch must use startup licenses without querying again")
 				require.Equal(t, uint64(7), chainClient.submissions[0][0].LicenseId)
 
-				time.Sleep(6 * time.Minute)
+				time.Sleep(10 * time.Second)
 				synctest.Wait()
-				require.Equal(t, uint64(1), atomic.LoadUint64(&lookupCount), "successful submissions should keep using the startup cache")
+				require.Equal(t, uint64(1), atomic.LoadUint64(&lookupCount), "successful submissions should keep using the cache between refreshes")
 
 				chainClient.submitErr = tc.submitErr
 				sendEpoch(101)
