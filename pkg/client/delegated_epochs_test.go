@@ -227,14 +227,18 @@ func TestDelegatedBlockSubscriptionFailsOverAfterStalledHandshake(t *testing.T) 
 }
 
 func TestSelfMiningStreamReplaysMissingBlocksBeforePublishing(t *testing.T) {
-	testSelfMiningStreamGap(t, 1, false, []uint64{2, 3, 6, 8, 9})
+	testSelfMiningStreamGap(t, 1, false, false, []uint64{2, 3, 6, 8, 9})
 }
 
 func TestSelfMiningStreamRebuildsAtBoundaryAfterLargeGap(t *testing.T) {
-	testSelfMiningStreamGap(t, 1000, true, []uint64{2, 3, 6, 8})
+	testSelfMiningStreamGap(t, 1000, true, false, []uint64{2, 3, 6, 8})
 }
 
-func testSelfMiningStreamGap(t *testing.T, gap int64, rebuild bool, wantLicenses []uint64) {
+func TestSelfMiningStreamRetriesTransientBackfillFailure(t *testing.T) {
+	testSelfMiningStreamGap(t, 1, false, true, []uint64{2, 3, 6, 8, 9})
+}
+
+func testSelfMiningStreamGap(t *testing.T, gap int64, rebuild, failFirstRequest bool, wantLicenses []uint64) {
 	t.Helper()
 	const chainID = "ault-test"
 	const blockQuery = "tm.event='NewBlock'"
@@ -261,6 +265,7 @@ func testSelfMiningStreamGap(t *testing.T, gap int64, rebuild bool, wantLicenses
 
 	serverErr := make(chan error, 1)
 	var blockRequests atomic.Int32
+	var subscriptions atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req rpctypes.RPCRequest
 		if r.URL.Path != "/websocket" {
@@ -276,10 +281,14 @@ func testSelfMiningStreamGap(t *testing.T, gap int64, rebuild bool, wantLicenses
 					SyncInfo: ctypes.SyncInfo{LatestBlockHeight: tipHeight, LatestBlockTime: tipTime},
 				})
 			case "block_results":
-				blockRequests.Add(1)
+				attempt := blockRequests.Add(1)
 				if rebuild {
 					http.Error(w, "unexpected historical block request", http.StatusBadRequest)
 					return
+				}
+				if failFirstRequest && attempt == 1 {
+					response = rpctypes.RPCInternalError(req.ID, fmt.Errorf("temporarily unavailable"))
+					break
 				}
 				response = rpctypes.NewRPCSuccessResponse(req.ID, &ctypes.ResultBlockResults{
 					Height: firstHeight + 1, TxsResults: []*abci.ExecTxResult{{Events: []abci.Event{mint}}},
@@ -302,6 +311,7 @@ func testSelfMiningStreamGap(t *testing.T, gap int64, rebuild bool, wantLicenses
 			serverErr <- err
 			return
 		}
+		subscriptions.Add(1)
 		updates := []cmttypes.EventDataNewBlock{
 			{
 				Block:               &cmttypes.Block{Header: cmttypes.Header{ChainID: chainID, Height: firstHeight, Time: baseTime}},
@@ -319,6 +329,7 @@ func testSelfMiningStreamGap(t *testing.T, gap int64, rebuild bool, wantLicenses
 				return
 			}
 		}
+		_, _, _ = conn.ReadMessage()
 	}))
 	defer server.Close()
 	c.rpcEndpoints = []string{server.URL}
@@ -356,9 +367,12 @@ func testSelfMiningStreamGap(t *testing.T, gap int64, rebuild bool, wantLicenses
 	}
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)
+	require.EqualValues(t, 1, subscriptions.Load(), "the cache should recover without reconnecting")
 	if rebuild {
 		require.Zero(t, blockRequests.Load())
 		require.Contains(t, query.heights, fmt.Sprint(tipHeight))
+	} else if failFirstRequest {
+		require.EqualValues(t, 2, blockRequests.Load())
 	} else {
 		require.EqualValues(t, 1, blockRequests.Load())
 	}

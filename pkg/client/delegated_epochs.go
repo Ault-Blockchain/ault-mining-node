@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	maxMiningReplayBlocks = 256
-	miningReplayTimeout   = 15 * time.Second
+	maxMiningReplayBlocks      = 256
+	miningReplayTimeout        = 15 * time.Second
+	miningReplayRequestTimeout = 5 * time.Second
 )
 
 type miningEventCache interface {
@@ -149,20 +150,39 @@ func (c *ChainClient) replayMiningBlocks(ctx context.Context, rpc *cmthttp.HTTP,
 	ctx, cancel := context.WithTimeout(ctx, miningReplayTimeout)
 	defer cancel()
 	for missing := state.height + 1; missing < height; missing++ {
-		queryCtx, cancel := context.WithTimeout(ctx, licenseQueryTimeout)
-		results, err := rpc.BlockResults(queryCtx, &missing)
-		cancel()
+		results, err := recoverMiningBlock(ctx, rpc, missing)
 		if err != nil {
 			return fmt.Errorf("could not recover block %d: %w", missing, err)
-		}
-		if results == nil || results.Height != missing {
-			return fmt.Errorf("unexpected block results for height %d", missing)
 		}
 		if err := c.applyMiningBlock(ctx, selfMining, state, results); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func recoverMiningBlock(ctx context.Context, rpc *cmthttp.HTTP, height int64) (*ctypes.ResultBlockResults, error) {
+	var lastErr error
+	for attempt := range 2 {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(rpcRetryDelay):
+			}
+		}
+		queryCtx, cancel := context.WithTimeout(ctx, miningReplayRequestTimeout)
+		results, err := rpc.BlockResults(queryCtx, &height)
+		cancel()
+		if err == nil {
+			if results != nil && results.Height == height {
+				return results, nil
+			}
+			err = fmt.Errorf("unexpected block results")
+		}
+		lastErr = err
+	}
+	return nil, lastErr
 }
 
 func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, state *miningEpochState, block *ctypes.ResultBlockResults) error {
