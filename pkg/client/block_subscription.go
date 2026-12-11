@@ -9,7 +9,9 @@ import (
 	"time"
 
 	cmtjson "github.com/cometbft/cometbft/libs/json"
+	cmthttp "github.com/cometbft/cometbft/rpc/client/http"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+	jsonrpcclient "github.com/cometbft/cometbft/rpc/jsonrpc/client"
 	rpctypes "github.com/cometbft/cometbft/rpc/jsonrpc/types"
 	"github.com/gorilla/websocket"
 )
@@ -18,6 +20,55 @@ const (
 	blockSubscriptionTimeout = 5 * time.Second
 	newBlockQuery            = "tm.event='NewBlock'"
 )
+
+type rpcBlockTip struct {
+	height int64
+	time   time.Time
+}
+
+// LatestBlockTime returns the timestamp of the highest committed block reported by synced RPC nodes.
+func (c *ChainClient) LatestBlockTime(ctx context.Context) (time.Time, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	tips := make(chan rpcBlockTip, len(c.rpcEndpoints))
+	for _, endpoint := range c.rpcEndpoints {
+		go func() { tips <- c.syncedRPCTip(ctx, endpoint) }()
+	}
+
+	var highest rpcBlockTip
+collect:
+	for range c.rpcEndpoints {
+		select {
+		case tip := <-tips:
+			if tip.height > highest.height {
+				highest = tip
+			}
+		case <-ctx.Done():
+			break collect
+		}
+	}
+	if highest.height == 0 {
+		return time.Time{}, fmt.Errorf("no synced RPC endpoint reported the chain tip")
+	}
+	return highest.time, nil
+}
+
+func (c *ChainClient) syncedRPCTip(ctx context.Context, endpoint string) rpcBlockTip {
+	httpClient, err := jsonrpcclient.DefaultHTTPClient(endpoint)
+	if err != nil {
+		return rpcBlockTip{}
+	}
+	defer httpClient.CloseIdleConnections()
+	rpc, err := cmthttp.NewWithClient(endpoint, "/websocket", httpClient)
+	if err != nil {
+		return rpcBlockTip{}
+	}
+	status, err := rpc.Status(ctx)
+	if err != nil || status == nil || status.NodeInfo.Network != c.chainID || status.SyncInfo.CatchingUp || status.SyncInfo.LatestBlockTime.IsZero() {
+		return rpcBlockTip{}
+	}
+	return rpcBlockTip{height: status.SyncInfo.LatestBlockHeight, time: status.SyncInfo.LatestBlockTime}
+}
 
 func dialBlockSubscription(ctx context.Context, endpoint string) (*websocket.Conn, error) {
 	u, err := url.Parse(endpoint)

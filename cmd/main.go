@@ -386,6 +386,9 @@ func mineCmd() *cobra.Command {
 
 			streamDelegations := continuous && !selfMining
 			newManager := func(licenses []uint64) (*mining.MinerManager, error) {
+				if continuous && selfMining {
+					return mining.NewStreamingSelfMinerManager(chainClient)
+				}
 				if streamDelegations {
 					return mining.NewStreamingMinerManager(chainClient)
 				}

@@ -53,6 +53,8 @@ type fakeChainClient struct {
 	epochChan         chan<- *minertypes.QueryEpochResponse
 	submitErr         error
 	delegatedEpochs   func(context.Context, func(*minertypes.QueryEpochResponse, []uint64)) error
+	selfMiningEpochs  func(context.Context, func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error
+	latestBlockTime   func(context.Context) (time.Time, error)
 }
 
 func (f *fakeChainClient) GetOwnerAddress() (sdk.AccAddress, error) {
@@ -94,6 +96,14 @@ func (f *fakeChainClient) MonitorEpochs(ctx context.Context, epochChan chan<- *m
 
 func (f *fakeChainClient) MonitorDelegatedEpochs(ctx context.Context, publish func(*minertypes.QueryEpochResponse, []uint64)) error {
 	return f.delegatedEpochs(ctx, publish)
+}
+
+func (f *fakeChainClient) MonitorSelfMiningEpochs(ctx context.Context, publish func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error {
+	return f.selfMiningEpochs(ctx, publish)
+}
+
+func (f *fakeChainClient) LatestBlockTime(ctx context.Context) (time.Time, error) {
+	return f.latestBlockTime(ctx)
 }
 
 func (f *fakeChainClient) GetParams(ctx context.Context) (*minertypes.Params, error) {
@@ -393,14 +403,14 @@ func TestProcessEpochSplitsBatchesAtChainLimit(t *testing.T) {
 	assert.Len(t, seen, 501)
 }
 
-func TestSelfMiningRefreshesLicensesWithoutRejection(t *testing.T) {
+func TestSelfMiningSubmitsOnlyWithCaughtUpLicenseState(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		initial []uint64
-		want    []uint64
+		name string
+		lag  time.Duration
+		want []uint64
 	}{
-		{name: "empty startup cache", want: []uint64{8}},
-		{name: "existing licenses still accepted", initial: []uint64{7}, want: []uint64{7, 8}},
+		{name: "skip stale snapshot before mining", lag: 31 * time.Second, want: []uint64{7, 8}},
+		{name: "check for a new tip before submission", want: []uint64{7}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -410,27 +420,38 @@ func TestSelfMiningRefreshesLicensesWithoutRejection(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 
-				var licensesChanged atomic.Bool
-				chainClient := &fakeChainClient{miningLicenses: func(context.Context, bool) ([]uint64, error) {
-					if licensesChanged.Load() {
-						return tc.want, nil
-					}
-					return tc.initial, nil
-				}}
+				epoch := &minertypes.QueryEpochResponse{
+					Epoch: 100, Seed: make([]byte, 32), Threshold: bytes.Repeat([]byte{0xff}, 32),
+				}
+				blockTime := time.Now()
+				var publish func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)
+				var heightChecks atomic.Uint64
+				chainClient := &fakeChainClient{
+					currentEpoch: epoch,
+					selfMiningEpochs: func(ctx context.Context, update func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error {
+						publish = update
+						<-ctx.Done()
+						return ctx.Err()
+					},
+					latestBlockTime: func(context.Context) (time.Time, error) {
+						if heightChecks.Add(1) == 1 {
+							return blockTime.Add(tc.lag), nil
+						}
+						return blockTime.Add(31 * time.Second), nil
+					},
+				}
 				manager, err := NewMinerManager(chainClient, true)
 				require.NoError(t, err)
 				done := make(chan error, 1)
 				go func() { done <- manager.Start(ctx) }()
 				synctest.Wait()
 
-				licensesChanged.Store(true)
-				time.Sleep(2 * time.Minute)
+				require.NotNil(t, publish)
+				publish(epoch, 10, blockTime, []uint64{7, 9})
 				synctest.Wait()
-				epoch := &minertypes.QueryEpochResponse{
-					Epoch: 100, Seed: make([]byte, 32), Threshold: bytes.Repeat([]byte{0xff}, 32),
-				}
-				chainClient.currentEpoch = epoch
-				chainClient.epochChan <- epoch
+				require.Empty(t, chainClient.submissions, "the license index is 31 seconds behind")
+				publish(epoch, 11, blockTime.Add(time.Second), []uint64{7, 8})
+				time.Sleep(time.Second)
 				synctest.Wait()
 
 				require.Len(t, chainClient.submissions, 1)
@@ -450,7 +471,6 @@ func TestStartRefreshesLicensesAfterSubmissionRejection(t *testing.T) {
 	unauthorized := errors.New("tx failed code=17: submission 0 (license 7, epoch 101): submitter cosmos1... is not the authorized miner for license 7: unauthorized: not license owner")
 	for _, tc := range []struct {
 		name       string
-		selfMining bool
 		submitErr  error
 		refreshed  []uint64
 		refreshErr error
@@ -458,7 +478,6 @@ func TestStartRefreshesLicensesAfterSubmissionRejection(t *testing.T) {
 		noRefresh  bool
 	}{
 		{name: "delegation changes", submitErr: unauthorized, refreshed: []uint64{8}, want: []uint64{8}},
-		{name: "ownership changes", selfMining: true, submitErr: unauthorized, refreshed: []uint64{8}, want: []uint64{8}},
 		{name: "failed refresh keeps licenses", submitErr: unauthorized, refreshErr: errors.New("license query unavailable"), want: []uint64{7}},
 		{name: "empty refresh clears licenses", submitErr: errors.New("transaction failed with code 2: submission 0 (license 7, epoch 101): license not found")},
 		{name: "sequence mismatch keeps cache without refreshing", submitErr: errors.New("sequence mismatch (expected 41, got 40)"), want: []uint64{7}, noRefresh: true},
@@ -474,7 +493,7 @@ func TestStartRefreshesLicensesAfterSubmissionRejection(t *testing.T) {
 				var lookupCount uint64
 				chainClient := &fakeChainClient{
 					miningLicenses: func(ctx context.Context, selfMining bool) ([]uint64, error) {
-						if selfMining != tc.selfMining {
+						if selfMining {
 							return nil, errors.New("unexpected mining mode")
 						}
 						if atomic.AddUint64(&lookupCount, 1) == 1 {
@@ -488,7 +507,7 @@ func TestStartRefreshesLicensesAfterSubmissionRejection(t *testing.T) {
 						}
 					},
 				}
-				manager, err := NewMinerManager(chainClient, tc.selfMining)
+				manager, err := NewMinerManager(chainClient, false)
 				require.NoError(t, err)
 				done := make(chan error, 1)
 				go func() { done <- manager.Start(ctx) }()

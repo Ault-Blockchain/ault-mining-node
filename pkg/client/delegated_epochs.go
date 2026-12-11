@@ -19,21 +19,43 @@ import (
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
 
-type delegatedEpochState struct {
-	cache  *delegationEventCache
+type miningEventCache interface {
+	advanceEpoch()
+	applyEvents([]abci.Event) error
+	licenses() []uint64
+}
+
+type miningEpochState struct {
+	cache  miningEventCache
 	height int64
 	epoch  *minertypes.QueryEpochResponse
 }
 
 // MonitorDelegatedEpochs publishes the epoch and license snapshot derived from committed blocks.
 func (c *ChainClient) MonitorDelegatedEpochs(ctx context.Context, publish func(*minertypes.QueryEpochResponse, []uint64)) error {
-	state := &delegatedEpochState{}
+	return c.monitorMiningEpochs(ctx, false, func(info *minertypes.QueryEpochResponse, _ int64, _ time.Time, licenses []uint64) {
+		publish(info, licenses)
+	})
+}
+
+// MonitorSelfMiningEpochs reports the latest indexed self-mining snapshot.
+// A nil epoch marks an interrupted stream until its block history is caught up again.
+func (c *ChainClient) MonitorSelfMiningEpochs(ctx context.Context, publish func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error {
+	return c.monitorMiningEpochs(ctx, true, publish)
+}
+
+func (c *ChainClient) monitorMiningEpochs(ctx context.Context, selfMining bool, publish func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error {
+	state := &miningEpochState{}
 	for ctx.Err() == nil {
 		for _, endpoint := range c.rpcEndpoints {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if err := c.monitorDelegatedBlocks(ctx, endpoint, state, publish); err != nil && ctx.Err() == nil {
+			err := c.monitorMiningBlocks(ctx, endpoint, selfMining, state, publish)
+			if selfMining {
+				publish(nil, 0, time.Time{}, nil)
+			}
+			if err != nil && ctx.Err() == nil {
 				metricChainReachable.Set(0)
 				log.Printf("Block subscription interrupted on %s: %v", endpoint, err)
 			}
@@ -47,7 +69,7 @@ func (c *ChainClient) MonitorDelegatedEpochs(ctx context.Context, publish func(*
 	return ctx.Err()
 }
 
-func (c *ChainClient) monitorDelegatedBlocks(ctx context.Context, endpoint string, state *delegatedEpochState, publish func(*minertypes.QueryEpochResponse, []uint64)) error {
+func (c *ChainClient) monitorMiningBlocks(ctx context.Context, endpoint string, selfMining bool, state *miningEpochState, publish func(*minertypes.QueryEpochResponse, int64, time.Time, []uint64)) error {
 	httpClient, err := jsonrpcclient.DefaultHTTPClient(endpoint)
 	if err != nil {
 		return err
@@ -99,29 +121,29 @@ func (c *ChainClient) monitorDelegatedBlocks(ctx context.Context, endpoint strin
 				results, err := rpc.BlockResults(queryCtx, &missing)
 				cancel()
 				if err != nil || results == nil || results.Height != missing {
-					*state = delegatedEpochState{}
+					*state = miningEpochState{}
 					return fmt.Errorf("could not recover block %d: %v", missing, err)
 				}
-				if err := c.applyDelegatedBlock(ctx, state, results); err != nil {
-					*state = delegatedEpochState{}
+				if err := c.applyMiningBlock(ctx, selfMining, state, results); err != nil {
+					*state = miningEpochState{}
 					return err
 				}
 			}
-			if err := c.applyDelegatedBlock(ctx, state, &ctypes.ResultBlockResults{
+			if err := c.applyMiningBlock(ctx, selfMining, state, &ctypes.ResultBlockResults{
 				Height: height, TxsResults: block.ResultFinalizeBlock.TxResults, FinalizeBlockEvents: block.ResultFinalizeBlock.Events,
 			}); err != nil {
-				*state = delegatedEpochState{}
+				*state = miningEpochState{}
 				return err
 			}
 			metricChainReachable.Set(1)
-			if state.epoch != previousEpoch {
-				publish(state.epoch, state.cache.licenses())
+			if state.epoch != nil && (selfMining || state.epoch != previousEpoch) {
+				publish(state.epoch, state.height, block.Block.Time, state.cache.licenses())
 			}
 		}
 	}
 }
 
-func (c *ChainClient) applyDelegatedBlock(ctx context.Context, state *delegatedEpochState, block *ctypes.ResultBlockResults) error {
+func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, state *miningEpochState, block *ctypes.ResultBlockResults) error {
 	epoch, err := epochFromBlock(block.FinalizeBlockEvents)
 	if err != nil {
 		return err
@@ -135,12 +157,16 @@ func (c *ChainClient) applyDelegatedBlock(ctx context.Context, state *delegatedE
 		// in this same block are still pending for the following epoch.
 		queryCtx := metadata.AppendToOutgoingContext(ctx, grpctypes.GRPCBlockHeightHeader, strconv.FormatInt(block.Height, 10))
 		owner := c.address.String()
-		licenses, err := c.GetMiningLicenses(queryCtx, owner, false)
+		licenses, err := c.GetMiningLicenses(queryCtx, owner, selfMining)
 		if err != nil {
 			return fmt.Errorf("could not load license snapshot at height %d: %w", block.Height, err)
 		}
-		state.cache = newDelegationEventCache(owner, licenses)
-		log.Printf("Loaded %d delegated licenses at block %d", len(licenses), block.Height)
+		if selfMining {
+			state.cache = newSelfMiningEventCache(owner, licenses)
+		} else {
+			state.cache = newDelegationEventCache(owner, licenses)
+		}
+		log.Printf("Loaded %d mining licenses at block %d", len(licenses), block.Height)
 	}
 	if epoch != nil {
 		state.cache.advanceEpoch()
@@ -160,6 +186,9 @@ func (c *ChainClient) applyDelegatedBlock(ctx context.Context, state *delegatedE
 	// Governance may emit license events while executing proposals in EndBlock.
 	if err := state.cache.applyEvents(block.FinalizeBlockEvents); err != nil {
 		return fmt.Errorf("could not apply end-block license events at height %d: %w", block.Height, err)
+	}
+	if cache, ok := state.cache.(*selfMiningEventCache); ok {
+		cache.initialBlock = false
 	}
 	state.height = block.Height
 	return nil

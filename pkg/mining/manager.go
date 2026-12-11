@@ -34,7 +34,12 @@ func NewStreamingMinerManager(chainClient ChainClient) (*MinerManager, error) {
 	return newMinerManager(chainClient, false, true, nil)
 }
 
-func newMinerManager(chainClient ChainClient, selfMining, streamDelegations bool, initialLicenses []uint64) (*MinerManager, error) {
+// NewStreamingSelfMinerManager loads an owned-license snapshot from the block stream.
+func NewStreamingSelfMinerManager(chainClient ChainClient) (*MinerManager, error) {
+	return newMinerManager(chainClient, true, true, nil)
+}
+
+func newMinerManager(chainClient ChainClient, selfMining, streamLicenses bool, initialLicenses []uint64) (*MinerManager, error) {
 	// Load VRF key from environment variable
 	vrfPrivKey, vrfPubKey, err := loadVRFKeyFromEnv()
 	if err != nil {
@@ -54,14 +59,14 @@ func newMinerManager(chainClient ChainClient, selfMining, streamDelegations bool
 	}
 	log.Printf("Mining mode: %s (use --self-mining to mine owned licenses)", mode)
 	licenses := slices.Clone(initialLicenses)
-	if licenses == nil && !streamDelegations {
+	if licenses == nil && !streamLicenses {
 		licenses, err = chainClient.GetMiningLicenses(context.Background(), ownerAddr.String(), selfMining)
 		if err != nil {
 			return nil, fmt.Errorf("failed to query mining licenses: %w", err)
 		}
 	}
-	if streamDelegations {
-		log.Println("Waiting for a committed epoch before loading the delegated license snapshot")
+	if streamLicenses {
+		log.Println("Waiting for a committed epoch before loading the mining license snapshot")
 	} else if len(licenses) == 0 {
 		log.Printf("No mining licenses found for %s in %s mode at startup", ownerAddr.String(), mode)
 	} else {
@@ -80,14 +85,14 @@ func newMinerManager(chainClient ChainClient, selfMining, streamDelegations bool
 	}
 
 	m := &MinerManager{
-		ownerAddr:         ownerAddr,
-		vrfPrivKey:        vrfPrivKey,
-		vrfPubKey:         vrfPubKey,
-		licenses:          licenses,
-		selfMining:        selfMining,
-		chainClient:       chainClient,
-		stats:             stats,
-		streamDelegations: streamDelegations,
+		ownerAddr:      ownerAddr,
+		vrfPrivKey:     vrfPrivKey,
+		vrfPubKey:      vrfPubKey,
+		licenses:       licenses,
+		selfMining:     selfMining,
+		chainClient:    chainClient,
+		stats:          stats,
+		streamLicenses: streamLicenses,
 	}
 
 	// Optional sanity: compare configured owner VRF key with chain state when present
@@ -138,8 +143,6 @@ func loadVRFKeyFromEnv() ([]byte, []byte, error) {
 	return pk.Bytes(), pubKeyBytes, nil
 }
 
-const selfMiningLicenseRefreshInterval = time.Minute
-
 // Start begins mining with all configured licenses
 func (m *MinerManager) Start(ctx context.Context) error {
 	log.Printf("Starting miner for owner %s with %d licenses", m.ownerAddr.String(), len(m.licenseSnapshot()))
@@ -147,15 +150,12 @@ func (m *MinerManager) Start(ctx context.Context) error {
 	// Expose operator address as info gauge for label joins in Prometheus/Grafana.
 	metricOperatorInfo.WithLabelValues(m.ownerAddr.String()).Set(1)
 
-	if m.streamDelegations {
-		return m.startDelegated(ctx)
-	}
-
-	var refreshTick <-chan time.Time
 	if m.selfMining {
-		ticker := time.NewTicker(selfMiningLicenseRefreshInterval)
-		defer ticker.Stop()
-		refreshTick = ticker.C
+		m.streamLicenses = true
+		return m.startSelfMining(ctx)
+	}
+	if m.streamLicenses {
+		return m.startDelegated(ctx)
 	}
 
 	// Start monitoring epochs
@@ -167,8 +167,6 @@ func (m *MinerManager) Start(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-refreshTick:
-			m.refreshLicenses(ctx)
 		case epochInfo := <-epochChan:
 			m.processEpoch(ctx, epochInfo)
 		}
@@ -314,7 +312,7 @@ func (m *MinerManager) mineEpoch(ctx context.Context, epochInfo *minertypes.Quer
 
 func (m *MinerManager) canSubmitEpoch(ctx context.Context, epoch uint64) bool {
 	queryCtx := ctx
-	if m.streamDelegations {
+	if m.streamLicenses {
 		var cancel context.CancelFunc
 		queryCtx, cancel = context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
@@ -326,7 +324,7 @@ func (m *MinerManager) canSubmitEpoch(ctx context.Context, epoch uint64) bool {
 	}
 
 	// A committed block can reach the WebSocket before the gRPC node sees it.
-	if m.streamDelegations && current.Epoch < epoch {
+	if m.streamLicenses && current.Epoch < epoch {
 		ticker := time.NewTicker(500 * time.Millisecond)
 		defer ticker.Stop()
 		for err != nil || current.Epoch < epoch {
@@ -456,6 +454,26 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 
 	// Validate all results are from the same epoch (should always be true given our collection logic)
 	expectedEpoch := workResults[0].Epoch
+	if m.selfMining && m.streamLicenses {
+		licenses, ready := m.waitForIndexedLicenses(ctx, expectedEpoch)
+		if !ready {
+			return
+		}
+		eligible := make(map[uint64]struct{}, len(licenses))
+		for _, id := range licenses {
+			eligible[id] = struct{}{}
+		}
+		validResults := workResults[:0]
+		for _, result := range workResults {
+			if _, ok := eligible[result.LicenseId]; ok {
+				validResults = append(validResults, result)
+			}
+		}
+		workResults = validResults
+		if len(workResults) == 0 {
+			return
+		}
+	}
 	for i, result := range workResults {
 		if result.Epoch != expectedEpoch {
 			log.Printf("⚠️  Warning: Mixed epochs in batch (result %d has epoch %d, expected %d)", i, result.Epoch, expectedEpoch)
@@ -471,7 +489,7 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 			log.Printf("💡 Some licenses may have already submitted for this epoch")
 			reason = "duplicate"
 		} else if strings.Contains(err.Error(), "not the authorized miner for license") || strings.Contains(err.Error(), ": license not found") {
-			if !m.streamDelegations {
+			if !m.streamLicenses {
 				m.refreshLicenses(ctx)
 			}
 			reason = "not_eligible"

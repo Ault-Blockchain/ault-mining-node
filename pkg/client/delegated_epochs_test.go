@@ -11,6 +11,7 @@ import (
 	"time"
 
 	abci "github.com/cometbft/cometbft/abci/types"
+	"github.com/cometbft/cometbft/p2p"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
 	rpctypes "github.com/cometbft/cometbft/rpc/jsonrpc/types"
 	cmttypes "github.com/cometbft/cometbft/types"
@@ -18,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
+	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
 
@@ -114,6 +116,116 @@ func TestDelegatedBlockSubscriptionFailsOverAfterStalledHandshake(t *testing.T) 
 		t.Fatal(err)
 	case <-ctx.Done():
 		t.Fatal("healthy endpoint did not publish an epoch after the first handshake stalled")
+	}
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+}
+
+func TestSelfMiningStreamReplaysMissingBlocksBeforePublishing(t *testing.T) {
+	const chainID = "ault-test"
+	const blockQuery = "tm.event='NewBlock'"
+	query := &selfMiningBootstrapQuery{}
+	c := &ChainClient{
+		address: make([]byte, 20), chainID: chainID, grpcEndpoints: []grpcEndpointConfig{{}},
+		licenseClient: query, queryClient: selfMiningDelegationQuery{bootstrap: query},
+	}
+	baseTime := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	tipTime := baseTime.Add(2 * time.Second)
+	epochEvent := abci.Event{Type: minertypes.EventTypeEpochStart, Attributes: []abci.EventAttribute{
+		{Key: minertypes.AttributeKeyEpoch, Value: "100"},
+		{Key: minertypes.AttributeKeySeed, Value: strings.Repeat("ab", 32)},
+		{Key: minertypes.AttributeKeyThreshold, Value: strings.Repeat("ff", 32)},
+	}}
+	mint := abci.Event{Type: licensetypes.EventTypeMintLicense, Attributes: []abci.EventAttribute{
+		{Key: licensetypes.AttributeKeyTo, Value: c.address.String()},
+		{Key: licensetypes.AttributeKeyID, Value: "9"},
+	}}
+
+	serverErr := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req rpctypes.RPCRequest
+		if r.URL.Path != "/websocket" {
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			var response rpctypes.RPCResponse
+			switch req.Method {
+			case "status":
+				response = rpctypes.NewRPCSuccessResponse(req.ID, &ctypes.ResultStatus{
+					NodeInfo: p2p.DefaultNodeInfo{Network: chainID},
+					SyncInfo: ctypes.SyncInfo{LatestBlockHeight: 12, LatestBlockTime: tipTime},
+				})
+			case "block_results":
+				response = rpctypes.NewRPCSuccessResponse(req.ID, &ctypes.ResultBlockResults{
+					Height: 11, TxsResults: []*abci.ExecTxResult{{Events: []abci.Event{mint}}},
+				})
+			default:
+				http.Error(w, req.Method, http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(response)
+			return
+		}
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		if err := conn.ReadJSON(&req); err != nil {
+			serverErr <- err
+			return
+		}
+		updates := []cmttypes.EventDataNewBlock{
+			{
+				Block:               &cmttypes.Block{Header: cmttypes.Header{ChainID: chainID, Height: 10, Time: baseTime}},
+				ResultFinalizeBlock: abci.ResponseFinalizeBlock{Events: []abci.Event{epochEvent}},
+			},
+			{Block: &cmttypes.Block{Header: cmttypes.Header{ChainID: chainID, Height: 12, Time: tipTime}}},
+		}
+		for _, block := range updates {
+			event := &ctypes.ResultEvent{Query: blockQuery, Data: block}
+			if err := conn.WriteJSON(rpctypes.NewRPCSuccessResponse(req.ID, event)); err != nil {
+				serverErr <- err
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	c.rpcEndpoints = []string{server.URL}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	actualTip, err := c.LatestBlockTime(ctx)
+	require.NoError(t, err)
+	require.Equal(t, tipTime, actualTip)
+
+	type snapshot struct {
+		blockTime time.Time
+		licenses  []uint64
+	}
+	published := make(chan snapshot, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- c.MonitorSelfMiningEpochs(ctx, func(_ *minertypes.QueryEpochResponse, height int64, blockTime time.Time, ids []uint64) {
+			if height == 12 {
+				select {
+				case published <- snapshot{blockTime, ids}:
+				case <-ctx.Done():
+				}
+			}
+		})
+	}()
+	select {
+	case got := <-published:
+		require.Equal(t, tipTime, got.blockTime)
+		require.ElementsMatch(t, []uint64{2, 3, 6, 8, 9}, got.licenses)
+	case err := <-serverErr:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal("recovered license was never published")
 	}
 	cancel()
 	require.ErrorIs(t, <-done, context.Canceled)

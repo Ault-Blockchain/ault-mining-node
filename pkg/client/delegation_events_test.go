@@ -69,7 +69,7 @@ func TestDelegationEventsMatchEquivalentOperatorAddresses(t *testing.T) {
 func TestDelegatedBlockAppliesQueuedChangesBeforeTransactions(t *testing.T) {
 	cache := newDelegationEventCache("miner", []uint64{1, 3})
 	cache.pending[2] = "miner"
-	state := &delegatedEpochState{cache: cache, height: 9}
+	state := &miningEpochState{cache: cache, height: 9}
 	client := &ChainClient{}
 	epochStart := func(epoch string) abci.Event {
 		return abci.Event{Type: minertypes.EventTypeEpochStart, Attributes: []abci.EventAttribute{
@@ -84,7 +84,7 @@ func TestDelegatedBlockAppliesQueuedChangesBeforeTransactions(t *testing.T) {
 			Attributes: []abci.EventAttribute{{Key: "license_ids", Value: id}},
 		}}
 	}
-	require.NoError(t, client.applyDelegatedBlock(context.Background(), state, &ctypes.ResultBlockResults{
+	require.NoError(t, client.applyMiningBlock(context.Background(), false, state, &ctypes.ResultBlockResults{
 		Height: 10,
 		FinalizeBlockEvents: []abci.Event{
 			epochStart("100"),
@@ -94,7 +94,7 @@ func TestDelegatedBlockAppliesQueuedChangesBeforeTransactions(t *testing.T) {
 	}))
 	require.Equal(t, uint64(100), state.epoch.Epoch)
 	require.ElementsMatch(t, []uint64{1, 2}, cache.licenses(), "cancellation in the epoch-start block is still pending")
-	require.NoError(t, client.applyDelegatedBlock(context.Background(), state, &ctypes.ResultBlockResults{
+	require.NoError(t, client.applyMiningBlock(context.Background(), false, state, &ctypes.ResultBlockResults{
 		Height: 11, FinalizeBlockEvents: []abci.Event{epochStart("101")},
 	}))
 	require.Equal(t, uint64(101), state.epoch.Epoch)
