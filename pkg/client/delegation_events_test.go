@@ -17,17 +17,19 @@ import (
 func TestDelegationEventCache(t *testing.T) {
 	cache := newDelegationEventCache("miner", []uint64{1, 2, 3, 4})
 	require.NoError(t, cache.applyEvents([]abci.Event{
-		{Type: minertypes.EventTypeBatchDelegate, Attributes: []abci.EventAttribute{{Key: "operator", Value: "miner"}, {Key: "license_ids", Value: "5,6"}}},
+		{Type: minertypes.EventTypeBatchDelegate, Attributes: []abci.EventAttribute{{Key: "operator", Value: "miner"}, {Key: "license_ids", Value: "5,6,7,8"}}},
 		{Type: minertypes.EventTypeBatchRedelegate, Attributes: []abci.EventAttribute{{Key: "new_operator", Value: "other"}, {Key: "license_ids", Value: "1"}}},
 		{Type: minertypes.EventTypeBatchCancelDelegation, Attributes: []abci.EventAttribute{{Key: "license_ids", Value: "2"}}},
 		{Type: minertypes.EventTypeBatchRedelegate, Attributes: []abci.EventAttribute{{Key: "new_operator", Value: "removed"}, {Key: "license_ids", Value: "3"}}},
 		{Type: minertypes.EventTypeOperatorUnregistered, Attributes: []abci.EventAttribute{{Key: "operator", Value: "removed"}}},
 		{Type: licensetypes.EventTypeRevokeLicense, Attributes: []abci.EventAttribute{{Key: "id", Value: "4"}}},
 		{Type: licensetypes.EventTypeBurnLicense, Attributes: []abci.EventAttribute{{Key: "id", Value: "6"}}},
+		{Type: minertypes.EventTypeBatchRedelegate, Attributes: []abci.EventAttribute{{Key: "new_operator", Value: "other"}, {Key: "license_ids", Value: "7"}}},
+		{Type: minertypes.EventTypeBatchCancelDelegation, Attributes: []abci.EventAttribute{{Key: "license_ids", Value: "8"}}},
 	}))
 	require.ElementsMatch(t, []uint64{1, 2, 3}, cache.licenses())
 	cache.advanceEpoch()
-	require.ElementsMatch(t, []uint64{3, 5}, cache.licenses())
+	require.ElementsMatch(t, []uint64{3, 5}, cache.licenses(), "later redelegations and cancellations must supersede pending incoming delegations")
 }
 
 func TestDelegationEventsMatchEquivalentOperatorAddresses(t *testing.T) {

@@ -59,7 +59,9 @@ func (c *delegationEventCache) applyEvents(events []abci.Event) error {
 				if err != nil {
 					return fmt.Errorf("invalid license ID in %s event: %w", event.Type, err)
 				}
-				if _, ours := c.active[id]; ours || target == c.operator {
+				_, active := c.active[id]
+				_, pending := c.pending[id]
+				if active || pending || target == c.operator {
 					c.pending[id] = target
 				}
 			}
