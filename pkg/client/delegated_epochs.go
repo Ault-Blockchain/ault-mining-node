@@ -11,6 +11,7 @@ import (
 	abci "github.com/cometbft/cometbft/abci/types"
 	cmthttp "github.com/cometbft/cometbft/rpc/client/http"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+	jsonrpcclient "github.com/cometbft/cometbft/rpc/jsonrpc/client"
 	cmttypes "github.com/cometbft/cometbft/types"
 	grpctypes "github.com/cosmos/cosmos-sdk/types/grpc"
 	"google.golang.org/grpc/metadata"
@@ -47,26 +48,39 @@ func (c *ChainClient) MonitorDelegatedEpochs(ctx context.Context, publish func(*
 }
 
 func (c *ChainClient) monitorDelegatedBlocks(ctx context.Context, endpoint string, state *delegatedEpochState, publish func(*minertypes.QueryEpochResponse, []uint64)) error {
-	rpc, err := cmthttp.New(endpoint, "/websocket")
+	httpClient, err := jsonrpcclient.DefaultHTTPClient(endpoint)
 	if err != nil {
 		return err
 	}
-	if err := rpc.Start(); err != nil {
+	defer httpClient.CloseIdleConnections()
+	rpc, err := cmthttp.NewWithClient(endpoint, "/websocket", httpClient)
+	if err != nil {
 		return err
 	}
-	defer rpc.Stop()
 
-	events, err := rpc.Subscribe(ctx, "miner", "tm.event='NewBlock'", 64)
+	conn, err := dialBlockSubscription(ctx, endpoint)
 	if err != nil {
 		return err
 	}
+	defer conn.Close()
+
+	events := make(chan ctypes.ResultEvent, 64)
+	streamErr := make(chan error, 1)
+	go func() {
+		defer close(events)
+		streamErr <- receiveBlockEvents(conn, events)
+	}()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(30 * time.Second):
 			return fmt.Errorf("timed out waiting for a new block")
-		case event := <-events:
+		case event, ok := <-events:
+			if !ok {
+				return <-streamErr
+			}
 			block, ok := event.Data.(cmttypes.EventDataNewBlock)
 			if !ok || block.Block == nil || block.Block.ChainID != c.chainID {
 				return fmt.Errorf("unexpected new block event for chain %s", c.chainID)
