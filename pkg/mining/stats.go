@@ -90,6 +90,9 @@ type LicenseStats struct {
 
 // GetStats returns current mining statistics
 func (m *MinerManager) GetStats() MiningStats {
+	m.licensesMu.RLock()
+	defer m.licensesMu.RUnlock()
+
 	// Create a copy with atomic loads
 	stats := MiningStats{
 		StartTime:          m.stats.StartTime,

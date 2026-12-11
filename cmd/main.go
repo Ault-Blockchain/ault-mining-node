@@ -384,6 +384,14 @@ func mineCmd() *cobra.Command {
 			}
 			defer chainClient.Close()
 
+			streamDelegations := continuous && !selfMining
+			newManager := func(licenses []uint64) (*mining.MinerManager, error) {
+				if streamDelegations {
+					return mining.NewStreamingMinerManager(chainClient)
+				}
+				return mining.NewMinerManager(chainClient, selfMining, licenses...)
+			}
+
 			// Setup signal handling
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -440,19 +448,26 @@ func mineCmd() *cobra.Command {
 					default:
 					}
 
-					licenses, err := chainClient.GetMiningLicenses(ctx, ownerAddr.String(), selfMining)
+					var licenses []uint64
+					var ready bool
+					if streamDelegations {
+						ready, err = chainClient.HasDelegatedLicenses(ctx, ownerAddr.String())
+					} else {
+						licenses, err = chainClient.GetMiningLicenses(ctx, ownerAddr.String(), selfMining)
+						ready = len(licenses) != 0
+					}
 					if err != nil {
 						log.Printf("Error checking licenses: %v", err)
 						time.Sleep(30 * time.Second)
 						continue
 					}
 
-					if len(licenses) == 0 {
+					if !ready {
 						time.Sleep(30 * time.Second)
 						continue
 					}
 
-					log.Printf("Found %d mining license(s)!", len(licenses))
+					log.Print("Found mining licenses")
 					if err := chainClient.EnsureAccountOpened(ctx); err != nil {
 						log.Printf("Operator account is not ready (will retry): %v", err)
 						time.Sleep(30 * time.Second)
@@ -501,7 +516,7 @@ func mineCmd() *cobra.Command {
 
 					// VRF registered + licenses exist = ready to mine
 					log.Println("Initializing miner...")
-					manager, err := mining.NewMinerManager(chainClient, selfMining, licenses...)
+					manager, err := newManager(licenses)
 					if err != nil {
 						log.Printf("Failed to create miner manager: %v (will retry)", err)
 						time.Sleep(30 * time.Second)
@@ -509,7 +524,6 @@ func mineCmd() *cobra.Command {
 					}
 
 					if continuous {
-						log.Printf("Starting continuous mining with %d license(s)...", len(licenses))
 						return manager.Start(ctx)
 					} else {
 						log.Println("Mining single epoch...")
@@ -528,7 +542,7 @@ func mineCmd() *cobra.Command {
 				return err
 			}
 			log.Println("Initializing Ault Miner...")
-			manager, err := mining.NewMinerManager(chainClient, selfMining)
+			manager, err := newManager(nil)
 			if err != nil {
 				return fmt.Errorf("failed to create miner manager: %w", err)
 			}
@@ -544,7 +558,6 @@ func mineCmd() *cobra.Command {
 			log.Printf("VRF key verified (nonce: %d)", keyInfo.Nonce)
 
 			if continuous {
-				log.Printf("Starting continuous mining with %d license(s)...", len(manager.GetLicenses()))
 				return manager.Start(ctx)
 			} else {
 				log.Println("Mining single epoch...")

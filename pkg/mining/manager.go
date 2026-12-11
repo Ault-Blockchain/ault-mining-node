@@ -26,6 +26,15 @@ import (
 
 // NewMinerManager creates a miner, reusing licenses already fetched during startup when supplied.
 func NewMinerManager(chainClient ChainClient, selfMining bool, initialLicenses ...uint64) (*MinerManager, error) {
+	return newMinerManager(chainClient, selfMining, false, initialLicenses)
+}
+
+// NewStreamingMinerManager loads the delegated license snapshot at the first streamed epoch.
+func NewStreamingMinerManager(chainClient ChainClient) (*MinerManager, error) {
+	return newMinerManager(chainClient, false, true, nil)
+}
+
+func newMinerManager(chainClient ChainClient, selfMining, streamDelegations bool, initialLicenses []uint64) (*MinerManager, error) {
 	// Load VRF key from environment variable
 	vrfPrivKey, vrfPubKey, err := loadVRFKeyFromEnv()
 	if err != nil {
@@ -45,13 +54,15 @@ func NewMinerManager(chainClient ChainClient, selfMining bool, initialLicenses .
 	}
 	log.Printf("Mining mode: %s (use --self-mining to mine owned licenses)", mode)
 	licenses := slices.Clone(initialLicenses)
-	if licenses == nil {
+	if licenses == nil && !streamDelegations {
 		licenses, err = chainClient.GetMiningLicenses(context.Background(), ownerAddr.String(), selfMining)
 		if err != nil {
 			return nil, fmt.Errorf("failed to query mining licenses: %w", err)
 		}
 	}
-	if len(licenses) == 0 {
+	if streamDelegations {
+		log.Println("Waiting for a committed epoch before loading the delegated license snapshot")
+	} else if len(licenses) == 0 {
 		log.Printf("No mining licenses found for %s in %s mode at startup", ownerAddr.String(), mode)
 	} else {
 		log.Printf("Auto-detected %d mining license(s)", len(licenses))
@@ -69,13 +80,14 @@ func NewMinerManager(chainClient ChainClient, selfMining bool, initialLicenses .
 	}
 
 	m := &MinerManager{
-		ownerAddr:   ownerAddr,
-		vrfPrivKey:  vrfPrivKey,
-		vrfPubKey:   vrfPubKey,
-		licenses:    licenses,
-		selfMining:  selfMining,
-		chainClient: chainClient,
-		stats:       stats,
+		ownerAddr:         ownerAddr,
+		vrfPrivKey:        vrfPrivKey,
+		vrfPubKey:         vrfPubKey,
+		licenses:          licenses,
+		selfMining:        selfMining,
+		chainClient:       chainClient,
+		stats:             stats,
+		streamDelegations: streamDelegations,
 	}
 
 	// Optional sanity: compare configured owner VRF key with chain state when present
@@ -133,6 +145,10 @@ func (m *MinerManager) Start(ctx context.Context) error {
 	// Expose operator address as info gauge for label joins in Prometheus/Grafana.
 	metricOperatorInfo.WithLabelValues(m.ownerAddr.String()).Set(1)
 
+	if m.streamDelegations {
+		return m.startDelegated(ctx)
+	}
+
 	// Start monitoring epochs
 	epochChan := make(chan *minertypes.QueryEpochResponse, 1)
 	go m.chainClient.MonitorEpochs(ctx, epochChan)
@@ -186,7 +202,10 @@ func (m *MinerManager) processEpoch(ctx context.Context, epochInfo *minertypes.Q
 		log.Printf("Epoch advanced from %d to %d before processing; jumping to current epoch", epochInfo.Epoch, currentEpoch.Epoch)
 		epochInfo = currentEpoch
 	}
+	m.mineEpoch(ctx, epochInfo)
+}
 
+func (m *MinerManager) mineEpoch(ctx context.Context, epochInfo *minertypes.QueryEpochResponse) {
 	// MonitorEpochs can resend an epoch (e.g. a lagging endpoint after a reset), and the jump above
 	// can land on one already processed. Skip it so VRF/PoW work isn't redone or resubmitted.
 	if epochInfo.Epoch == atomic.LoadUint64(&m.stats.LastProcessedEpoch) {
@@ -417,7 +436,9 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 			log.Printf("💡 Some licenses may have already submitted for this epoch")
 			reason = "duplicate"
 		} else if strings.Contains(err.Error(), "not the authorized miner for license") || strings.Contains(err.Error(), ": license not found") {
-			m.refreshLicenses(ctx)
+			if !m.streamDelegations {
+				m.refreshLicenses(ctx)
+			}
 			reason = "not_eligible"
 		} else if strings.Contains(err.Error(), "not eligible") {
 			log.Printf("💡 Some licenses may be quarantined or not properly configured")

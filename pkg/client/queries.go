@@ -394,17 +394,7 @@ func (c *ChainClient) GetDelegatedLicenses(ctx context.Context, operatorAddr str
 	var nextKey []byte
 
 	for {
-		resp, err := queryWithEndpointRotation(ctx, c, func() (*minertypes.QueryDelegatedLicensesResponse, error) {
-			queryCtx, cancel := context.WithTimeout(ctx, licenseQueryTimeout)
-			defer cancel()
-			return c.queryClient.DelegatedLicenses(queryCtx, &minertypes.QueryDelegatedLicensesRequest{
-				Operator: operatorAddr,
-				Pagination: &query.PageRequest{
-					Key:   nextKey,
-					Limit: 1000,
-				},
-			})
-		})
+		resp, err := c.delegatedLicensesPage(ctx, operatorAddr, &query.PageRequest{Key: nextKey, Limit: 1000})
 		if err != nil {
 			return nil, fmt.Errorf("failed to query delegated licenses: %w", err)
 		}
@@ -418,6 +408,25 @@ func (c *ChainClient) GetDelegatedLicenses(ctx context.Context, operatorAddr str
 	}
 
 	return allLicenses, nil
+}
+
+// HasDelegatedLicenses checks auto-mode readiness without downloading the snapshot.
+func (c *ChainClient) HasDelegatedLicenses(ctx context.Context, operator string) (bool, error) {
+	page, err := c.delegatedLicensesPage(ctx, operator, &query.PageRequest{Limit: 1})
+	if err != nil {
+		return false, err
+	}
+	return len(page.LicenseIds) != 0, nil
+}
+
+func (c *ChainClient) delegatedLicensesPage(ctx context.Context, operator string, pagination *query.PageRequest) (*minertypes.QueryDelegatedLicensesResponse, error) {
+	return queryWithEndpointRotation(ctx, c, func() (*minertypes.QueryDelegatedLicensesResponse, error) {
+		queryCtx, cancel := context.WithTimeout(ctx, licenseQueryTimeout)
+		defer cancel()
+		return c.queryClient.DelegatedLicenses(queryCtx, &minertypes.QueryDelegatedLicensesRequest{
+			Operator: operator, Pagination: pagination,
+		})
+	})
 }
 
 // MonitorEpochs monitors for new epochs and sends them to a channel

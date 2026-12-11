@@ -21,6 +21,7 @@ type MinerManager struct {
 	stats       *MiningStats
 
 	refreshingLicenses bool // guarded by licensesMu
+	streamDelegations  bool
 }
 
 // ChainClient defines the interface for chain interactions
@@ -31,6 +32,7 @@ type ChainClient interface {
 	GetLicenseMinerInfo(ctx context.Context, licenseID uint64) (*minertypes.QueryLicenseMinerInfoResponse, error)
 	GetMiningLicenses(ctx context.Context, miner string, selfMining bool) ([]uint64, error)
 	MonitorEpochs(ctx context.Context, epochChan chan<- *minertypes.QueryEpochResponse) error
+	MonitorDelegatedEpochs(ctx context.Context, publish func(*minertypes.QueryEpochResponse, []uint64)) error
 	GetParams(ctx context.Context) (*minertypes.Params, error)
 	BatchSubmitWork(ctx context.Context, workResults []minertypes.WorkSubmission) (string, error)
 	GetCurrentEpoch(ctx context.Context) (*minertypes.QueryEpochResponse, error)
