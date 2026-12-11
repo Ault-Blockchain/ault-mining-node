@@ -7,6 +7,7 @@ import (
 
 	abci "github.com/cometbft/cometbft/abci/types"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
+	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/stretchr/testify/require"
 
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
@@ -27,6 +28,42 @@ func TestDelegationEventCache(t *testing.T) {
 	require.ElementsMatch(t, []uint64{1, 2, 3}, cache.licenses())
 	cache.advanceEpoch()
 	require.ElementsMatch(t, []uint64{3, 5}, cache.licenses())
+}
+
+func TestDelegationEventsMatchEquivalentOperatorAddresses(t *testing.T) {
+	operator := sdk.AccAddress(make([]byte, 20)).String()
+	uppercase := strings.ToUpper(operator)
+	for _, tc := range []struct {
+		name       string
+		target     string
+		unregister string
+		want       []uint64
+	}{
+		{name: "delegated to uppercase operator", target: uppercase, want: []uint64{7}},
+		{name: "uppercase operator unregisters", target: operator, unregister: uppercase},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cache := newDelegationEventCache(operator, nil)
+			events := []abci.Event{{
+				Type: minertypes.EventTypeBatchDelegate,
+				Attributes: []abci.EventAttribute{
+					{Key: minertypes.AttributeKeyOperator, Value: tc.target},
+					{Key: minertypes.AttributeKeyLicenseIDs, Value: "7"},
+				},
+			}}
+			if tc.unregister != "" {
+				events = append(events, abci.Event{
+					Type: minertypes.EventTypeOperatorUnregistered,
+					Attributes: []abci.EventAttribute{
+						{Key: minertypes.AttributeKeyOperator, Value: tc.unregister},
+					},
+				})
+			}
+			require.NoError(t, cache.applyEvents(events))
+			cache.advanceEpoch()
+			require.ElementsMatch(t, tc.want, cache.licenses())
+		})
+	}
 }
 
 func TestDelegatedBlockAppliesQueuedChangesBeforeTransactions(t *testing.T) {

@@ -48,6 +48,8 @@ func (c *delegationEventCache) applyEvents(events []abci.Event) error {
 			case minertypes.EventTypeBatchRedelegate:
 				target = eventAttribute(event, minertypes.AttributeKeyNewOperator)
 			}
+			// The chain emits the original Bech32 spelling, which can be uppercase.
+			target = strings.ToLower(target)
 			if target == "" && event.Type != minertypes.EventTypeBatchCancelDelegation {
 				return fmt.Errorf("%s event missing target operator", event.Type)
 			}
@@ -62,7 +64,7 @@ func (c *delegationEventCache) applyEvents(events []abci.Event) error {
 				}
 			}
 		case minertypes.EventTypeOperatorUnregistered:
-			operator := eventAttribute(event, minertypes.AttributeKeyOperator)
+			operator := strings.ToLower(eventAttribute(event, minertypes.AttributeKeyOperator))
 			if operator == "" {
 				return fmt.Errorf("%s event missing operator", event.Type)
 			}
