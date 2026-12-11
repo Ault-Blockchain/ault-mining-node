@@ -72,6 +72,9 @@ func TestSelfMiningAppliesOwnershipAndDelegationEventsToPinnedSnapshot(t *testin
 		return event(minertypes.EventTypeEpochStart, "epoch", epoch, "seed", strings.Repeat("ab", 32), "threshold", strings.Repeat("ff", 32))
 	}
 	state := &miningEpochState{}
+	require.NoError(t, c.applyMiningBlock(context.Background(), true, state, &ctypes.ResultBlockResults{Height: 9}))
+	require.Nil(t, state.epoch, "self-mining waits for an epoch boundary before loading a snapshot")
+	require.Empty(t, query.heights)
 	require.NoError(t, c.applyMiningBlock(context.Background(), true, state, &ctypes.ResultBlockResults{
 		Height: 10,
 		TxsResults: []*abci.ExecTxResult{{Events: []abci.Event{

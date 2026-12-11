@@ -61,7 +61,7 @@ func newMinerManager(chainClient ChainClient, selfMining, streamLicenses bool, i
 		}
 	}
 	if streamLicenses {
-		log.Println("Waiting for a committed epoch before loading the mining license snapshot")
+		log.Println("Waiting for a committed block before loading the mining license snapshot")
 	} else if len(licenses) == 0 {
 		log.Printf("No mining licenses found for %s in %s mode at startup", ownerAddr.String(), mode)
 	} else {

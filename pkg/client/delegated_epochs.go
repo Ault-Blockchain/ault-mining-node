@@ -26,9 +26,10 @@ type miningEventCache interface {
 }
 
 type miningEpochState struct {
-	cache  miningEventCache
-	height int64
-	epoch  *minertypes.QueryEpochResponse
+	cache      miningEventCache
+	height     int64
+	epoch      *minertypes.QueryEpochResponse
+	rebaseline bool
 }
 
 // MonitorMiningEpochs publishes indexed licenses on each epoch change for delegated
@@ -138,14 +139,20 @@ func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, sta
 	if err != nil {
 		return err
 	}
-	if state.cache == nil {
-		if epoch == nil {
+	if state.cache == nil || (state.rebaseline && epoch != nil) {
+		if selfMining && epoch == nil {
 			return nil
 		}
-		// Establish the baseline at the first observed epoch boundary. The committed
-		// snapshot includes the queue just applied by BeginBlock. Any delegation txs
-		// in this same block are still pending for the following epoch.
 		queryCtx := metadata.AppendToOutgoingContext(ctx, grpctypes.GRPCBlockHeightHeader, strconv.FormatInt(block.Height, 10))
+		baselineEpoch := epoch
+		if baselineEpoch == nil {
+			epochCtx, cancel := context.WithTimeout(queryCtx, licenseQueryTimeout)
+			baselineEpoch, err = c.GetCurrentEpoch(epochCtx)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("could not load epoch at height %d: %w", block.Height, err)
+			}
+		}
 		owner := c.address.String()
 		licenses, err := c.GetMiningLicenses(queryCtx, owner, selfMining)
 		if err != nil {
@@ -156,6 +163,10 @@ func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, sta
 		} else {
 			state.cache = newDelegationEventCache(owner, licenses)
 		}
+		state.epoch = baselineEpoch
+		// A mid-epoch snapshot omits changes queued before the stream started.
+		// Reload at the next boundary once the chain has applied them.
+		state.rebaseline = epoch == nil
 		log.Printf("Loaded %d mining licenses at block %d", len(licenses), block.Height)
 	}
 	if epoch != nil {

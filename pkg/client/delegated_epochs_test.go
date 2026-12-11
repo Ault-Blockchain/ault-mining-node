@@ -15,9 +15,11 @@ import (
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
 	rpctypes "github.com/cometbft/cometbft/rpc/jsonrpc/types"
 	cmttypes "github.com/cometbft/cometbft/types"
+	grpctypes "github.com/cosmos/cosmos-sdk/types/grpc"
 	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
@@ -29,6 +31,79 @@ type delegatedBlockLicenseQuery struct {
 
 func (delegatedBlockLicenseQuery) DelegatedLicenses(context.Context, *minertypes.QueryDelegatedLicensesRequest, ...grpc.CallOption) (*minertypes.QueryDelegatedLicensesResponse, error) {
 	return &minertypes.QueryDelegatedLicensesResponse{LicenseIds: []uint64{7}}, nil
+}
+
+type delegatedRestartQuery struct {
+	minertypes.QueryClient
+	epochHeights    []string
+	snapshotHeights []string
+}
+
+func (q *delegatedRestartQuery) Epoch(ctx context.Context, _ *minertypes.QueryEpochRequest, _ ...grpc.CallOption) (*minertypes.QueryEpochResponse, error) {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	q.epochHeights = append(q.epochHeights, md.Get(grpctypes.GRPCBlockHeightHeader)...)
+	return &minertypes.QueryEpochResponse{Epoch: 100, Seed: make([]byte, 32), Threshold: make([]byte, 32)}, nil
+}
+
+func (q *delegatedRestartQuery) DelegatedLicenses(ctx context.Context, _ *minertypes.QueryDelegatedLicensesRequest, _ ...grpc.CallOption) (*minertypes.QueryDelegatedLicensesResponse, error) {
+	md, _ := metadata.FromOutgoingContext(ctx)
+	height := strings.Join(md.Get(grpctypes.GRPCBlockHeightHeader), ",")
+	q.snapshotHeights = append(q.snapshotHeights, height)
+	switch height {
+	case "10":
+		return &minertypes.QueryDelegatedLicensesResponse{LicenseIds: []uint64{1}}, nil
+	case "12":
+		return &minertypes.QueryDelegatedLicensesResponse{LicenseIds: []uint64{2}}, nil
+	default:
+		return nil, fmt.Errorf("unexpected snapshot height %q", height)
+	}
+}
+
+func TestDelegatedMiningRestartsMidEpochAndRebuildsAtNextBoundary(t *testing.T) {
+	query := &delegatedRestartQuery{}
+	c := &ChainClient{address: make([]byte, 20), grpcEndpoints: []grpcEndpointConfig{{}}, queryClient: query}
+	state := &miningEpochState{}
+	ctx := context.Background()
+	epochStart := func(epoch string) []abci.Event {
+		return []abci.Event{{
+			Type: minertypes.EventTypeEpochStart,
+			Attributes: []abci.EventAttribute{
+				{Key: minertypes.AttributeKeyEpoch, Value: epoch},
+				{Key: minertypes.AttributeKeySeed, Value: strings.Repeat("ab", 32)},
+				{Key: minertypes.AttributeKeyThreshold, Value: strings.Repeat("ff", 32)},
+			},
+		}}
+	}
+
+	require.NoError(t, c.applyMiningBlock(ctx, false, state, &ctypes.ResultBlockResults{Height: 10}))
+	require.NotNil(t, state.epoch)
+	require.Equal(t, uint64(100), state.epoch.Epoch)
+	require.Equal(t, int64(10), state.height)
+	require.Equal(t, []uint64{1}, state.cache.licenses())
+	require.Equal(t, []string{"10"}, query.epochHeights)
+	require.Equal(t, []string{"10"}, query.snapshotHeights)
+
+	require.NoError(t, c.applyMiningBlock(ctx, false, state, &ctypes.ResultBlockResults{Height: 11}))
+	require.Equal(t, []string{"10"}, query.snapshotHeights)
+	require.NoError(t, c.applyMiningBlock(ctx, false, state, &ctypes.ResultBlockResults{
+		Height:              12,
+		FinalizeBlockEvents: epochStart("101"),
+		TxsResults: []*abci.ExecTxResult{{Events: []abci.Event{{
+			Type: minertypes.EventTypeBatchDelegate,
+			Attributes: []abci.EventAttribute{
+				{Key: minertypes.AttributeKeyOperator, Value: c.address.String()},
+				{Key: minertypes.AttributeKeyLicenseIDs, Value: "3"},
+			},
+		}}}},
+	}))
+	require.Equal(t, uint64(101), state.epoch.Epoch)
+	require.Equal(t, []uint64{2}, state.cache.licenses(), "the boundary snapshot includes delegations queued before restart")
+
+	require.NoError(t, c.applyMiningBlock(ctx, false, state, &ctypes.ResultBlockResults{Height: 13, FinalizeBlockEvents: epochStart("102")}))
+	require.Equal(t, uint64(102), state.epoch.Epoch)
+	require.ElementsMatch(t, []uint64{2, 3}, state.cache.licenses(), "events from the boundary block apply in the following epoch")
+	require.Equal(t, []string{"10"}, query.epochHeights)
+	require.Equal(t, []string{"10", "12"}, query.snapshotHeights)
 }
 
 func TestDelegatedBlockSubscriptionFailsOverAfterStalledHandshake(t *testing.T) {
