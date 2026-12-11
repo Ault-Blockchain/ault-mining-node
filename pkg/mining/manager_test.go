@@ -43,6 +43,7 @@ func TestMain(m *testing.M) {
 type fakeChainClient struct {
 	currentEpoch      *minertypes.QueryEpochResponse
 	currentErr        error
+	getCurrentEpoch   func(context.Context) (*minertypes.QueryEpochResponse, error)
 	delegatedLicenses []uint64
 	delegatedErr      error
 	ownedLicenses     []uint64
@@ -111,6 +112,9 @@ func (f *fakeChainClient) BatchSubmitWork(ctx context.Context, workResults []min
 }
 
 func (f *fakeChainClient) GetCurrentEpoch(ctx context.Context) (*minertypes.QueryEpochResponse, error) {
+	if f.getCurrentEpoch != nil {
+		return f.getCurrentEpoch(ctx)
+	}
 	if f.currentErr != nil {
 		return nil, f.currentErr
 	}
@@ -128,47 +132,90 @@ func (f *fakeChainClient) GetChainID() string {
 func (f *fakeChainClient) Close() {}
 
 func TestStreamingMinerUsesEventLicenseSnapshots(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		priv, err := ecvrf.GenerateKey(bytes.NewReader(make([]byte, 32)))
-		require.NoError(t, err)
-		t.Setenv(config.EnvVRFKey, hex.EncodeToString(priv.Bytes()))
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
+	for _, tc := range []struct {
+		name         string
+		startsBehind bool
+		catchesUp    bool
+		skipsAhead   bool
+	}{
+		{name: "gRPC at event epoch"},
+		{name: "gRPC catches up after event", startsBehind: true, catchesUp: true},
+		{name: "gRPC skips past event", startsBehind: true, skipsAhead: true},
+		{name: "gRPC stays behind", startsBehind: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				priv, err := ecvrf.GenerateKey(bytes.NewReader(make([]byte, 32)))
+				require.NoError(t, err)
+				t.Setenv(config.EnvVRFKey, hex.EncodeToString(priv.Bytes()))
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
 
-		var publish func(*minertypes.QueryEpochResponse, []uint64)
-		var lookups uint64
-		chainClient := &fakeChainClient{
-			miningLicenses: func(context.Context, bool) ([]uint64, error) {
-				atomic.AddUint64(&lookups, 1)
-				return nil, errors.New("unexpected mining license lookup")
-			},
-			delegatedEpochs: func(ctx context.Context, update func(*minertypes.QueryEpochResponse, []uint64)) error {
-				publish = update
-				<-ctx.Done()
-				return ctx.Err()
-			},
-		}
-		manager, err := NewStreamingMinerManager(chainClient)
-		require.NoError(t, err)
-		done := make(chan error, 1)
-		go func() { done <- manager.Start(ctx) }()
-		synctest.Wait()
-		require.NotNil(t, publish)
+				var publish func(*minertypes.QueryEpochResponse, []uint64)
+				var lookups uint64
+				var grpcEpoch atomic.Pointer[minertypes.QueryEpochResponse]
+				chainClient := &fakeChainClient{
+					getCurrentEpoch: func(context.Context) (*minertypes.QueryEpochResponse, error) {
+						return grpcEpoch.Load(), nil
+					},
+					miningLicenses: func(context.Context, bool) ([]uint64, error) {
+						atomic.AddUint64(&lookups, 1)
+						return nil, errors.New("unexpected mining license lookup")
+					},
+					delegatedEpochs: func(ctx context.Context, update func(*minertypes.QueryEpochResponse, []uint64)) error {
+						publish = update
+						<-ctx.Done()
+						return ctx.Err()
+					},
+				}
+				manager, err := NewStreamingMinerManager(chainClient)
+				require.NoError(t, err)
+				done := make(chan error, 1)
+				go func() { done <- manager.Start(ctx) }()
+				synctest.Wait()
+				require.NotNil(t, publish)
 
-		for i, id := range []uint64{7, 8} {
-			epoch := &minertypes.QueryEpochResponse{
-				Epoch: uint64(100 + i), Seed: make([]byte, 32), Threshold: bytes.Repeat([]byte{0xff}, 32),
-			}
-			chainClient.currentEpoch = epoch
-			publish(epoch, []uint64{id})
-			synctest.Wait()
-			require.Len(t, chainClient.submissions, i+1)
-			require.Equal(t, id, chainClient.submissions[i][0].LicenseId)
-		}
-		require.Zero(t, atomic.LoadUint64(&lookups))
-		cancel()
-		require.ErrorIs(t, <-done, context.Canceled)
-	})
+				for i, id := range []uint64{7, 8} {
+					epoch := &minertypes.QueryEpochResponse{
+						Epoch: uint64(100 + i), Seed: make([]byte, 32), Threshold: bytes.Repeat([]byte{0xff}, 32),
+					}
+					if tc.startsBehind {
+						previous := *epoch
+						previous.Epoch--
+						grpcEpoch.Store(&previous)
+					} else {
+						grpcEpoch.Store(epoch)
+					}
+					submissionsBefore := len(chainClient.submissions)
+					publish(epoch, []uint64{id})
+					synctest.Wait()
+					if tc.startsBehind {
+						require.Len(t, chainClient.submissions, submissionsBefore)
+						switch {
+						case tc.catchesUp:
+							grpcEpoch.Store(epoch)
+						case tc.skipsAhead:
+							next := *epoch
+							next.Epoch++
+							grpcEpoch.Store(&next)
+						}
+						time.Sleep(15 * time.Second)
+						synctest.Wait()
+					}
+					if tc.startsBehind && !tc.catchesUp {
+						require.Len(t, chainClient.submissions, submissionsBefore)
+						require.Equal(t, []uint64{id}, manager.GetLicenses())
+						continue
+					}
+					require.Len(t, chainClient.submissions, submissionsBefore+1)
+					require.Equal(t, id, chainClient.submissions[submissionsBefore][0].LicenseId)
+				}
+				require.Zero(t, atomic.LoadUint64(&lookups))
+				cancel()
+				require.ErrorIs(t, <-done, context.Canceled)
+			})
+		})
+	}
 }
 
 func TestNewMinerManagerMiningLicenses(t *testing.T) {

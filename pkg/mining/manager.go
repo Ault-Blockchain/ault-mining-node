@@ -279,13 +279,8 @@ func (m *MinerManager) mineEpoch(ctx context.Context, epochInfo *minertypes.Quer
 
 		// When batch is full, submit immediately
 		if len(currentBatch) >= batchSize {
-			// Check if epoch is still valid before submitting
 			if !epochExpired {
-				currentEpoch, err := m.chainClient.GetCurrentEpoch(ctx)
-				if err == nil && currentEpoch.Epoch != epochInfo.Epoch {
-					log.Printf("⏰ Epoch %d expired (current: %d), skipping remaining batches", epochInfo.Epoch, currentEpoch.Epoch)
-					epochExpired = true
-				}
+				epochExpired = !m.canSubmitEpoch(ctx, epochInfo.Epoch)
 			}
 
 			if epochExpired {
@@ -301,16 +296,10 @@ func (m *MinerManager) mineEpoch(ctx context.Context, epochInfo *minertypes.Quer
 	}
 
 	// Submit remaining results (if epoch not expired)
-	if len(currentBatch) > 0 && !epochExpired {
-		// Final check before last batch
-		currentEpoch, err := m.chainClient.GetCurrentEpoch(ctx)
-		if err == nil && currentEpoch.Epoch != epochInfo.Epoch {
-			log.Printf("⏰ Epoch %d expired (current: %d), skipping final batch", epochInfo.Epoch, currentEpoch.Epoch)
-		} else {
-			batchNum++
-			log.Printf("📦 Submitting final batch %d (%d submissions)...", batchNum, len(currentBatch))
-			m.submitBatchWork(ctx, currentBatch)
-		}
+	if len(currentBatch) > 0 && !epochExpired && m.canSubmitEpoch(ctx, epochInfo.Epoch) {
+		batchNum++
+		log.Printf("📦 Submitting final batch %d (%d submissions)...", batchNum, len(currentBatch))
+		m.submitBatchWork(ctx, currentBatch)
 	}
 
 	if totalWins > 0 {
@@ -321,6 +310,41 @@ func (m *MinerManager) mineEpoch(ctx context.Context, epochInfo *minertypes.Quer
 
 	// Update last processed epoch
 	atomic.StoreUint64(&m.stats.LastProcessedEpoch, epochInfo.Epoch)
+}
+
+func (m *MinerManager) canSubmitEpoch(ctx context.Context, epoch uint64) bool {
+	queryCtx := ctx
+	if m.streamDelegations {
+		var cancel context.CancelFunc
+		queryCtx, cancel = context.WithTimeout(ctx, 6*time.Second)
+		defer cancel()
+	}
+
+	current, err := m.chainClient.GetCurrentEpoch(queryCtx)
+	if err != nil {
+		return ctx.Err() == nil
+	}
+
+	// A committed block can reach the WebSocket before the gRPC node sees it.
+	if m.streamDelegations && current.Epoch < epoch {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
+		for err != nil || current.Epoch < epoch {
+			select {
+			case <-queryCtx.Done():
+				log.Printf("Timed out waiting for gRPC to reach epoch %d", epoch)
+				return false
+			case <-ticker.C:
+				current, err = m.chainClient.GetCurrentEpoch(queryCtx)
+			}
+		}
+	}
+
+	if current.Epoch != epoch {
+		log.Printf("Skipping remaining batches for epoch %d (current: %d)", epoch, current.Epoch)
+		return false
+	}
+	return ctx.Err() == nil
 }
 
 // processLicenseForBatch processes mining for a single license and returns result if won
