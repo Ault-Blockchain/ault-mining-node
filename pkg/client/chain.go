@@ -111,6 +111,7 @@ func NewChainClientWithKey(operatorKeyHex string) (*ChainClient, error) {
 		epochQueryConns:   make(map[grpcEndpointConfig]*grpc.ClientConn),
 		epochQueryClients: make(map[grpcEndpointConfig]minertypes.QueryClient),
 		chainID:           cfg.ChainID,
+		queryTimeout:      cfg.QueryTimeout,
 		privKey:           privKey,
 		address:           address,
 		interfaceRegistry: interfaceRegistry,
@@ -125,6 +126,13 @@ func NewChainClientWithKey(operatorKeyHex string) (*ChainClient, error) {
 	}
 
 	return client, nil
+}
+
+func (c *ChainClient) miningQueryTimeout() time.Duration {
+	if c.queryTimeout > 0 {
+		return c.queryTimeout
+	}
+	return config.DefaultChainQueryTimeout
 }
 
 // GetOwnerAddress returns the operator's address

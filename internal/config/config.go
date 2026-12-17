@@ -5,6 +5,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
@@ -20,6 +21,8 @@ const (
 	EnvAPIPort      = "MINER_API_PORT"
 	EnvBatchSize    = "MINER_BATCH_SIZE"
 	EnvDataDir      = "MINER_DATA_DIR"
+
+	EnvChainQueryTimeout = "CHAIN_QUERY_TIMEOUT"
 )
 
 // Default values
@@ -30,6 +33,8 @@ const (
 	DefaultAPIPort      = "8080"
 	DefaultBatchSize    = minertypes.MaxBatchSubmissions
 	DefaultDataDir      = "data" // Data directory for keys
+
+	DefaultChainQueryTimeout = 30 * time.Second
 )
 
 // Config holds all miner configuration values
@@ -37,6 +42,7 @@ type Config struct {
 	GRPCEndpoint   string
 	GRPCRequireTLS bool // Require TLS for every CHAIN_GRPC endpoint (no plaintext fallback)
 	RPCEndpoint    string
+	QueryTimeout   time.Duration
 	ChainID        string
 	APIPort        string
 	OperatorKey    string
@@ -72,6 +78,16 @@ func Load() error {
 			}
 		}
 
+		queryTimeout := DefaultChainQueryTimeout
+		if value := os.Getenv(EnvChainQueryTimeout); value != "" {
+			duration, err := time.ParseDuration(value)
+			if err != nil || duration <= 0 {
+				cfgErr = fmt.Errorf("%s must be a positive duration such as 30s", EnvChainQueryTimeout)
+				return
+			}
+			queryTimeout = duration
+		}
+
 		operatorKey := os.Getenv(EnvOperatorKey)
 		vrfKey := os.Getenv(EnvVRFKey)
 
@@ -79,6 +95,7 @@ func Load() error {
 			GRPCEndpoint:   getEnvOrDefault(EnvChainGRPC, DefaultGRPCEndpoint),
 			GRPCRequireTLS: grpcRequireTLS,
 			RPCEndpoint:    getEnvOrDefault(EnvChainRPC, DefaultRPCEndpoint),
+			QueryTimeout:   queryTimeout,
 			ChainID:        getEnvOrDefault(EnvChainID, DefaultChainID),
 			APIPort:        getEnvOrDefault(EnvAPIPort, DefaultAPIPort),
 			OperatorKey:    operatorKey,

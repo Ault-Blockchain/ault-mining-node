@@ -21,11 +21,7 @@ import (
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
 
-const (
-	maxMiningReplayBlocks      = 256
-	miningReplayTimeout        = 15 * time.Second
-	miningReplayRequestTimeout = 5 * time.Second
-)
+const maxMiningReplayBlocks = 256
 
 type miningEventCache interface {
 	advanceEpoch()
@@ -38,6 +34,8 @@ type miningEpochState struct {
 	height     int64
 	epoch      *minertypes.QueryEpochResponse
 	rebaseline bool
+
+	publishedEpoch *minertypes.QueryEpochResponse
 }
 
 // MonitorMiningEpochs publishes indexed licenses on each epoch change for delegated
@@ -118,7 +116,6 @@ func (c *ChainClient) monitorMiningBlocks(ctx context.Context, endpoint string, 
 			if height <= state.height {
 				continue
 			}
-			previousEpoch := state.epoch
 			// Subscription delivery can lose events during reconnects or under load.
 			if gap := height - state.height - 1; state.height > 0 && gap > 0 {
 				if gap > maxMiningReplayBlocks {
@@ -128,18 +125,17 @@ func (c *ChainClient) monitorMiningBlocks(ctx context.Context, endpoint string, 
 						publish(nil, time.Time{}, nil)
 					}
 				} else if err := c.replayMiningBlocks(ctx, rpc, selfMining, state, height); err != nil {
-					*state = miningEpochState{}
 					return err
 				}
 			}
 			if err := c.applyMiningBlock(ctx, selfMining, state, &ctypes.ResultBlockResults{
 				Height: height, TxsResults: block.ResultFinalizeBlock.TxResults, FinalizeBlockEvents: block.ResultFinalizeBlock.Events,
 			}); err != nil {
-				*state = miningEpochState{}
 				return err
 			}
 			metricChainReachable.Set(1)
-			if state.epoch != nil && (selfMining || state.epoch != previousEpoch) {
+			if state.epoch != nil && (selfMining || state.epoch != state.publishedEpoch) {
+				state.publishedEpoch = state.epoch
 				publish(state.epoch, block.Block.Time, state.cache.licenses())
 			}
 		}
@@ -147,10 +143,9 @@ func (c *ChainClient) monitorMiningBlocks(ctx context.Context, endpoint string, 
 }
 
 func (c *ChainClient) replayMiningBlocks(ctx context.Context, rpc *cmthttp.HTTP, selfMining bool, state *miningEpochState, height int64) error {
-	ctx, cancel := context.WithTimeout(ctx, miningReplayTimeout)
-	defer cancel()
+	// Keep each applied height so another endpoint can resume at the first gap.
 	for missing := state.height + 1; missing < height; missing++ {
-		results, err := recoverMiningBlock(ctx, rpc, missing)
+		results, err := c.recoverMiningBlock(ctx, rpc, missing)
 		if err != nil {
 			return fmt.Errorf("could not recover block %d: %w", missing, err)
 		}
@@ -161,7 +156,7 @@ func (c *ChainClient) replayMiningBlocks(ctx context.Context, rpc *cmthttp.HTTP,
 	return nil
 }
 
-func recoverMiningBlock(ctx context.Context, rpc *cmthttp.HTTP, height int64) (*ctypes.ResultBlockResults, error) {
+func (c *ChainClient) recoverMiningBlock(ctx context.Context, rpc *cmthttp.HTTP, height int64) (*ctypes.ResultBlockResults, error) {
 	var lastErr error
 	for attempt := range 2 {
 		if attempt > 0 {
@@ -171,7 +166,7 @@ func recoverMiningBlock(ctx context.Context, rpc *cmthttp.HTTP, height int64) (*
 			case <-time.After(rpcRetryDelay):
 			}
 		}
-		queryCtx, cancel := context.WithTimeout(ctx, miningReplayRequestTimeout)
+		queryCtx, cancel := context.WithTimeout(ctx, c.miningQueryTimeout())
 		results, err := rpc.BlockResults(queryCtx, &height)
 		cancel()
 		if err == nil {
@@ -185,7 +180,7 @@ func recoverMiningBlock(ctx context.Context, rpc *cmthttp.HTTP, height int64) (*
 	return nil, lastErr
 }
 
-func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, state *miningEpochState, block *ctypes.ResultBlockResults) error {
+func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, state *miningEpochState, block *ctypes.ResultBlockResults) (err error) {
 	epoch, err := epochFromBlock(block.FinalizeBlockEvents)
 	if err != nil {
 		return err
@@ -197,7 +192,7 @@ func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, sta
 		queryCtx := metadata.AppendToOutgoingContext(ctx, grpctypes.GRPCBlockHeightHeader, strconv.FormatInt(block.Height, 10))
 		baselineEpoch := epoch
 		if baselineEpoch == nil {
-			epochCtx, cancel := context.WithTimeout(queryCtx, licenseQueryTimeout)
+			epochCtx, cancel := context.WithTimeout(queryCtx, c.miningQueryTimeout())
 			baselineEpoch, err = c.GetCurrentEpoch(epochCtx)
 			cancel()
 			if err != nil {
@@ -205,6 +200,7 @@ func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, sta
 			}
 		}
 		owner := c.address.String()
+		started := time.Now()
 		licenses, err := c.GetMiningLicenses(queryCtx, owner, selfMining)
 		if err != nil {
 			return fmt.Errorf("could not load license snapshot at height %d: %w", block.Height, err)
@@ -218,8 +214,14 @@ func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, sta
 		// A mid-epoch snapshot omits changes queued before the stream started.
 		// Reload at the next boundary once the chain has applied them.
 		state.rebaseline = epoch == nil
-		log.Printf("Loaded %d mining licenses at block %d", len(licenses), block.Height)
+		log.Printf("Loaded %d mining licenses at block %d in %s", len(licenses), block.Height, time.Since(started).Round(time.Millisecond))
 	}
+	// A failed event can leave partial changes once the cache starts updating.
+	defer func() {
+		if err != nil {
+			*state = miningEpochState{}
+		}
+	}()
 	if epoch != nil {
 		state.cache.advanceEpoch()
 		state.epoch = epoch
