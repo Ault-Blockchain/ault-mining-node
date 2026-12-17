@@ -20,10 +20,6 @@ import (
 // them up automatically without hammering the query on every tx.
 const feeFreeGasLimitsTTL = 30 * time.Second
 
-// Bound each license RPC independently so large inventories can still finish
-// even when a full, paginated fetch takes several minutes.
-const licenseQueryTimeout = 10 * time.Second
-
 func (c *ChainClient) getAccount(ctx context.Context, addr sdk.AccAddress) (sdk.AccountI, error) {
 	resp, err := queryWithEndpointRotation(ctx, c, func() (*authtypes.QueryAccountResponse, error) {
 		return c.authClient.Account(ctx, &authtypes.QueryAccountRequest{Address: addr.String()})
@@ -293,6 +289,7 @@ func (c *ChainClient) GetMiningLicenses(ctx context.Context, minerAddr string, s
 		protoCodec:    c.protoCodec,
 		queryClient:   c.queryClient,
 		licenseClient: c.licenseClient,
+		queryTimeout:  c.queryTimeout,
 	}
 	c.endpointMu.RUnlock()
 	defer queryClient.Close()
@@ -310,7 +307,7 @@ func (c *ChainClient) GetSelfMiningLicenses(ctx context.Context, ownerAddr strin
 	var nextKey []byte
 	for {
 		resp, err := queryWithEndpointRotation(ctx, c, func() (*licensetypes.QueryLicensesByOwnerResponse, error) {
-			queryCtx, cancel := context.WithTimeout(ctx, licenseQueryTimeout)
+			queryCtx, cancel := context.WithTimeout(ctx, c.miningQueryTimeout())
 			defer cancel()
 			return c.licenseClient.LicensesByOwner(queryCtx, &licensetypes.QueryLicensesByOwnerRequest{
 				Owner:      ownerAddr,
@@ -358,7 +355,7 @@ func (c *ChainClient) GetSelfMiningLicenses(ctx context.Context, ownerAddr strin
 					return
 				}
 				defer func() { <-sem }()
-				queryCtx, cancel := context.WithTimeout(ctx, licenseQueryTimeout)
+				queryCtx, cancel := context.WithTimeout(ctx, c.miningQueryTimeout())
 				defer cancel()
 				resp, err := queryClient.LicenseDelegation(queryCtx, &minertypes.QueryLicenseDelegationRequest{LicenseId: id})
 				if err == nil && resp == nil {
@@ -421,7 +418,7 @@ func (c *ChainClient) HasDelegatedLicenses(ctx context.Context, operator string)
 
 func (c *ChainClient) delegatedLicensesPage(ctx context.Context, operator string, pagination *query.PageRequest) (*minertypes.QueryDelegatedLicensesResponse, error) {
 	return queryWithEndpointRotation(ctx, c, func() (*minertypes.QueryDelegatedLicensesResponse, error) {
-		queryCtx, cancel := context.WithTimeout(ctx, licenseQueryTimeout)
+		queryCtx, cancel := context.WithTimeout(ctx, c.miningQueryTimeout())
 		defer cancel()
 		return c.queryClient.DelegatedLicenses(queryCtx, &minertypes.QueryDelegatedLicensesRequest{
 			Operator: operator, Pagination: pagination,

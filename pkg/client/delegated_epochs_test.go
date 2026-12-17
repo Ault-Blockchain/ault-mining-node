@@ -8,6 +8,7 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	abci "github.com/cometbft/cometbft/abci/types"
 	"github.com/cometbft/cometbft/p2p"
+	cmthttp "github.com/cometbft/cometbft/rpc/client/http"
 	ctypes "github.com/cometbft/cometbft/rpc/core/types"
 	rpctypes "github.com/cometbft/cometbft/rpc/jsonrpc/types"
 	cmttypes "github.com/cometbft/cometbft/types"
@@ -67,6 +69,7 @@ type delegatedRestartQuery struct {
 	minertypes.QueryClient
 	epochHeights    []string
 	snapshotHeights []string
+	snapshotTimeout time.Duration
 }
 
 func (q *delegatedRestartQuery) Epoch(ctx context.Context, _ *minertypes.QueryEpochRequest, _ ...grpc.CallOption) (*minertypes.QueryEpochResponse, error) {
@@ -79,6 +82,9 @@ func (q *delegatedRestartQuery) DelegatedLicenses(ctx context.Context, _ *minert
 	md, _ := metadata.FromOutgoingContext(ctx)
 	height := strings.Join(md.Get(grpctypes.GRPCBlockHeightHeader), ",")
 	q.snapshotHeights = append(q.snapshotHeights, height)
+	if deadline, ok := ctx.Deadline(); ok {
+		q.snapshotTimeout = time.Until(deadline)
+	}
 	switch height {
 	case "10":
 		return &minertypes.QueryDelegatedLicensesResponse{LicenseIds: []uint64{1}}, nil
@@ -89,21 +95,141 @@ func (q *delegatedRestartQuery) DelegatedLicenses(ctx context.Context, _ *minert
 	}
 }
 
-func TestDelegatedMiningRestartsMidEpochAndRebuildsAtNextBoundary(t *testing.T) {
+func TestMiningReplayFetchesBlocksConcurrentlyAndAppliesThemInOrder(t *testing.T) {
 	query := &delegatedRestartQuery{}
 	c := &ChainClient{address: make([]byte, 20), grpcEndpoints: []grpcEndpointConfig{{}}, queryClient: query}
+	state := &miningEpochState{cache: newDelegationEventCache(c.address.String(), []uint64{1}), height: 10, rebaseline: true}
+	secondRequest := make(chan struct{}, 1)
+	server := newMiningReplayTestServer(t, 0, func(ctx context.Context, height int64) (*ctypes.ResultBlockResults, error) {
+		result := &ctypes.ResultBlockResults{Height: height}
+		switch height {
+		case 11:
+			select {
+			case <-secondRequest:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		case 12:
+			secondRequest <- struct{}{}
+			result.FinalizeBlockEvents = replayTestEpoch("101")
+			result.TxsResults = []*abci.ExecTxResult{{Events: []abci.Event{{
+				Type: minertypes.EventTypeBatchDelegate,
+				Attributes: []abci.EventAttribute{
+					{Key: minertypes.AttributeKeyOperator, Value: c.address.String()},
+					{Key: minertypes.AttributeKeyLicenseIDs, Value: "7"},
+				},
+			}}}}
+		case 13:
+			result.FinalizeBlockEvents = replayTestEpoch("102")
+		}
+		return result, nil
+	})
+	rpc, err := cmthttp.New(server.URL, "/websocket")
+	require.NoError(t, err)
+	// A timer cancels a sequential replay while preserving the normal deadline
+	// seen by the snapshot query on the successful path.
+	ctx, cancel := context.WithCancel(context.Background())
+	timer := time.AfterFunc(2*time.Second, cancel)
+	defer timer.Stop()
+	defer cancel()
+	require.NoError(t, c.replayMiningBlocks(ctx, rpc, false, state, 14))
+	require.EqualValues(t, 13, state.height)
+	require.EqualValues(t, 102, state.epoch.Epoch)
+	require.ElementsMatch(t, []uint64{2, 7}, state.cache.licenses())
+	require.Equal(t, []string{"12"}, query.snapshotHeights)
+	require.Greater(t, query.snapshotTimeout, 25*time.Second)
+}
+
+func TestMiningStreamResumesAfterBackfillFailureAndPublishesRecoveredEpoch(t *testing.T) {
+	c := &ChainClient{chainID: "ault-test", queryTimeout: 750 * time.Millisecond}
+	state := &miningEpochState{cache: newDelegationEventCache("miner", []uint64{7}), height: 10, epoch: &minertypes.QueryEpochResponse{Epoch: 100}}
+	first := newMiningReplayTestServer(t, 13, func(ctx context.Context, height int64) (*ctypes.ResultBlockResults, error) {
+		if height != 11 {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return &ctypes.ResultBlockResults{Height: 11, FinalizeBlockEvents: replayTestEpoch("101")}, nil
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var published []uint64
+	publish := func(epoch *minertypes.QueryEpochResponse, _ time.Time, licenses []uint64) {
+		published = append(published, epoch.Epoch)
+		require.Equal(t, []uint64{7}, licenses)
+		cancel()
+	}
+	err := c.monitorMiningBlocks(ctx, first.URL, false, state, publish)
+	require.ErrorContains(t, err, "could not recover block 12")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.EqualValues(t, 11, state.height)
+	require.Empty(t, published)
+	second := newMiningReplayTestServer(t, 13, func(_ context.Context, height int64) (*ctypes.ResultBlockResults, error) {
+		if height != 12 {
+			return nil, fmt.Errorf("already applied block %d requested again", height)
+		}
+		return &ctypes.ResultBlockResults{Height: 12}, nil
+	})
+	require.ErrorIs(t, c.monitorMiningBlocks(ctx, second.URL, false, state, publish), context.Canceled)
+	require.Equal(t, []uint64{101}, published)
+	require.EqualValues(t, 13, state.height)
+}
+
+func replayTestEpoch(epoch string) []abci.Event {
+	return []abci.Event{{Type: minertypes.EventTypeEpochStart, Attributes: []abci.EventAttribute{
+		{Key: minertypes.AttributeKeyEpoch, Value: epoch},
+		{Key: minertypes.AttributeKeySeed, Value: strings.Repeat("ab", 32)},
+		{Key: minertypes.AttributeKeyThreshold, Value: strings.Repeat("ff", 32)},
+	}}}
+}
+
+func newMiningReplayTestServer(t *testing.T, tip int64, blockResults func(context.Context, int64) (*ctypes.ResultBlockResults, error)) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request rpctypes.RPCRequest
+		if r.URL.Path == "/websocket" {
+			upgrader := websocket.Upgrader{}
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			if err := conn.ReadJSON(&request); err != nil {
+				return
+			}
+			event := &ctypes.ResultEvent{Query: newBlockQuery, Data: cmttypes.EventDataNewBlock{
+				Block: &cmttypes.Block{Header: cmttypes.Header{ChainID: "ault-test", Height: tip}},
+			}}
+			if conn.WriteJSON(rpctypes.NewRPCSuccessResponse(request.ID, event)) == nil {
+				_, _, _ = conn.ReadMessage()
+			}
+			return
+		}
+		var params map[string]json.RawMessage
+		if json.NewDecoder(r.Body).Decode(&request) != nil || request.Method != "block_results" || json.Unmarshal(request.Params, &params) != nil {
+			http.Error(w, "expected block_results", http.StatusBadRequest)
+			return
+		}
+		height, err := strconv.ParseInt(strings.Trim(string(params["height"]), `"`), 10, 64)
+		if err != nil {
+			http.Error(w, "invalid height", http.StatusBadRequest)
+			return
+		}
+		result, err := blockResults(r.Context(), height)
+		if err != nil {
+			_ = json.NewEncoder(w).Encode(rpctypes.RPCInternalError(request.ID, err))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(rpctypes.NewRPCSuccessResponse(request.ID, result))
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestDelegatedMiningRestartsMidEpochAndRebuildsAtNextBoundary(t *testing.T) {
+	query := &delegatedRestartQuery{}
+	c := &ChainClient{address: make([]byte, 20), grpcEndpoints: []grpcEndpointConfig{{}}, queryClient: query, queryTimeout: 45 * time.Second}
 	state := &miningEpochState{}
 	ctx := context.Background()
-	epochStart := func(epoch string) []abci.Event {
-		return []abci.Event{{
-			Type: minertypes.EventTypeEpochStart,
-			Attributes: []abci.EventAttribute{
-				{Key: minertypes.AttributeKeyEpoch, Value: epoch},
-				{Key: minertypes.AttributeKeySeed, Value: strings.Repeat("ab", 32)},
-				{Key: minertypes.AttributeKeyThreshold, Value: strings.Repeat("ff", 32)},
-			},
-		}}
-	}
 
 	require.NoError(t, c.applyMiningBlock(ctx, false, state, &ctypes.ResultBlockResults{Height: 10}))
 	require.NotNil(t, state.epoch)
@@ -117,7 +243,7 @@ func TestDelegatedMiningRestartsMidEpochAndRebuildsAtNextBoundary(t *testing.T) 
 	require.Equal(t, []string{"10"}, query.snapshotHeights)
 	require.NoError(t, c.applyMiningBlock(ctx, false, state, &ctypes.ResultBlockResults{
 		Height:              12,
-		FinalizeBlockEvents: epochStart("101"),
+		FinalizeBlockEvents: replayTestEpoch("101"),
 		TxsResults: []*abci.ExecTxResult{{Events: []abci.Event{{
 			Type: minertypes.EventTypeBatchDelegate,
 			Attributes: []abci.EventAttribute{
@@ -129,11 +255,12 @@ func TestDelegatedMiningRestartsMidEpochAndRebuildsAtNextBoundary(t *testing.T) 
 	require.Equal(t, uint64(101), state.epoch.Epoch)
 	require.Equal(t, []uint64{2}, state.cache.licenses(), "the boundary snapshot includes delegations queued before restart")
 
-	require.NoError(t, c.applyMiningBlock(ctx, false, state, &ctypes.ResultBlockResults{Height: 13, FinalizeBlockEvents: epochStart("102")}))
+	require.NoError(t, c.applyMiningBlock(ctx, false, state, &ctypes.ResultBlockResults{Height: 13, FinalizeBlockEvents: replayTestEpoch("102")}))
 	require.Equal(t, uint64(102), state.epoch.Epoch)
 	require.ElementsMatch(t, []uint64{2, 3}, state.cache.licenses(), "events from the boundary block apply in the following epoch")
 	require.Equal(t, []string{"10"}, query.epochHeights)
 	require.Equal(t, []string{"10", "12"}, query.snapshotHeights)
+	require.Greater(t, query.snapshotTimeout, 40*time.Second)
 }
 
 func TestDelegatedBlockSubscriptionFailsOverAfterStalledHandshake(t *testing.T) {

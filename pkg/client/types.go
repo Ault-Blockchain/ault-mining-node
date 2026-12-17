@@ -32,6 +32,7 @@ type ChainClient struct {
 	epochQueryConns   map[grpcEndpointConfig]*grpc.ClientConn
 	epochQueryClients map[grpcEndpointConfig]minertypes.QueryClient
 	chainID           string
+	queryTimeout      time.Duration
 
 	// Operator key for signing
 	privKey cryptotypes.PrivKey
