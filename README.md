@@ -98,7 +98,7 @@ See **[Fly.io Deployment Guide](docs/FLY_DEPLOYMENT.md)**.
 | `CHAIN_GRPC`         | No       | `localhost:9090`        | `test-grpc.cloud.aultblockchain.xyz:9090`   | gRPC endpoint(s), comma-separated for fallback |
 | `CHAIN_GRPC_TLS`     | No       | `false`                 | `true`                                      | Require TLS for all gRPC endpoints     |
 | `CHAIN_RPC`          | No       | `tcp://localhost:26657` | `https://test-rpc.cloud.aultblockchain.xyz` | RPC endpoint(s), comma-separated for fallback  |
-| `CHAIN_QUERY_TIMEOUT` | No      | `30s`                   | -                                           | Positive duration per historical block request and license query outside block-stream bootstrap |
+| `CHAIN_QUERY_TIMEOUT` | No      | `30s`                   | -                                           | Positive duration per license query or historical block request |
 | `CHAIN_ID`           | No       | `ault_20904-1`          | `ault_10904-1`                              | Chain identifier                       |
 | `MINER_API_PORT`     | No       | `8080`                  | -                                           | REST API port                          |
 | `MINER_BATCH_SIZE`   | No       | `500`                  | -                                           | Max submissions per batch (capped at 500) |
@@ -106,7 +106,7 @@ See **[Fly.io Deployment Guide](docs/FLY_DEPLOYMENT.md)**.
 
 \*If both `MINER_OPERATOR_KEY` and `MINER_VRF_KEY` are unset, auto mode is enabled and keys are auto-generated.
 
-Block-stream bootstrap and its epoch-boundary refresh wait for all license pages at the selected block height. Stopping the miner cancels these queries.
+Block-stream bootstrap reads license pages at a fixed block height. The timeout applies to each page, so the full snapshot can take longer.
 
 ## Documentation
 

@@ -199,7 +199,7 @@ func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, sta
 		}
 		owner := c.address.String()
 		started := time.Now()
-		licenses, err := c.getMiningLicenses(queryCtx, owner, selfMining, 0)
+		licenses, err := c.GetMiningLicenses(queryCtx, owner, selfMining)
 		if err != nil {
 			return fmt.Errorf("could not load license snapshot at height %d: %w", block.Height, err)
 		}

@@ -281,10 +281,6 @@ func (c *ChainClient) GetOwnerKeyInfo(ctx context.Context, ownerAddr string) (*m
 
 // GetMiningLicenses selects owned or delegated licenses for the requested mining mode.
 func (c *ChainClient) GetMiningLicenses(ctx context.Context, minerAddr string, selfMining bool) ([]uint64, error) {
-	return c.getMiningLicenses(ctx, minerAddr, selfMining, c.miningQueryTimeout())
-}
-
-func (c *ChainClient) getMiningLicenses(ctx context.Context, minerAddr string, selfMining bool, queryTimeout time.Duration) ([]uint64, error) {
 	// Borrow the current connection. Any connections opened during license
 	// failover belong to this query so rotation won't interrupt mining.
 	c.endpointMu.RLock()
@@ -293,7 +289,7 @@ func (c *ChainClient) getMiningLicenses(ctx context.Context, minerAddr string, s
 		protoCodec:    c.protoCodec,
 		queryClient:   c.queryClient,
 		licenseClient: c.licenseClient,
-		queryTimeout:  queryTimeout,
+		queryTimeout:  c.queryTimeout,
 	}
 	c.endpointMu.RUnlock()
 	defer queryClient.Close()
@@ -304,14 +300,6 @@ func (c *ChainClient) getMiningLicenses(ctx context.Context, minerAddr string, s
 	return queryClient.GetDelegatedLicenses(ctx, minerAddr)
 }
 
-func (c *ChainClient) licenseQueryContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	if c.queryTimeout == 0 {
-		// Block-stream bootstrap is bounded only by the caller's context.
-		return context.WithCancel(ctx)
-	}
-	return context.WithTimeout(ctx, c.queryTimeout)
-}
-
 // GetSelfMiningLicenses returns active owned licenses that are not delegated away.
 func (c *ChainClient) GetSelfMiningLicenses(ctx context.Context, ownerAddr string) ([]uint64, error) {
 	seen := make(map[uint64]bool)
@@ -319,7 +307,7 @@ func (c *ChainClient) GetSelfMiningLicenses(ctx context.Context, ownerAddr strin
 	var nextKey []byte
 	for {
 		resp, err := queryWithEndpointRotation(ctx, c, func() (*licensetypes.QueryLicensesByOwnerResponse, error) {
-			queryCtx, cancel := c.licenseQueryContext(ctx)
+			queryCtx, cancel := context.WithTimeout(ctx, c.miningQueryTimeout())
 			defer cancel()
 			return c.licenseClient.LicensesByOwner(queryCtx, &licensetypes.QueryLicensesByOwnerRequest{
 				Owner:      ownerAddr,
@@ -367,7 +355,7 @@ func (c *ChainClient) GetSelfMiningLicenses(ctx context.Context, ownerAddr strin
 					return
 				}
 				defer func() { <-sem }()
-				queryCtx, cancel := c.licenseQueryContext(ctx)
+				queryCtx, cancel := context.WithTimeout(ctx, c.miningQueryTimeout())
 				defer cancel()
 				resp, err := queryClient.LicenseDelegation(queryCtx, &minertypes.QueryLicenseDelegationRequest{LicenseId: id})
 				if err == nil && resp == nil {
@@ -430,7 +418,7 @@ func (c *ChainClient) HasDelegatedLicenses(ctx context.Context, operator string)
 
 func (c *ChainClient) delegatedLicensesPage(ctx context.Context, operator string, pagination *query.PageRequest) (*minertypes.QueryDelegatedLicensesResponse, error) {
 	return queryWithEndpointRotation(ctx, c, func() (*minertypes.QueryDelegatedLicensesResponse, error) {
-		queryCtx, cancel := c.licenseQueryContext(ctx)
+		queryCtx, cancel := context.WithTimeout(ctx, c.miningQueryTimeout())
 		defer cancel()
 		return c.queryClient.DelegatedLicenses(queryCtx, &minertypes.QueryDelegatedLicensesRequest{
 			Operator: operator, Pagination: pagination,
