@@ -8,7 +8,6 @@ import (
 	"log"
 	"net/url"
 	"strconv"
-	"sync"
 	"time"
 
 	abci "github.com/cometbft/cometbft/abci/types"
@@ -22,10 +21,7 @@ import (
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
 
-const (
-	maxMiningReplayBlocks   = 256
-	miningReplayConcurrency = 8
-)
+const maxMiningReplayBlocks = 256
 
 type miningEventCache interface {
 	advanceEpoch()
@@ -146,27 +142,14 @@ func (c *ChainClient) monitorMiningBlocks(ctx context.Context, endpoint string, 
 }
 
 func (c *ChainClient) replayMiningBlocks(ctx context.Context, rpc *cmthttp.HTTP, selfMining bool, state *miningEpochState, height int64) error {
-	type fetchedBlock struct {
-		results *ctypes.ResultBlockResults
-		err     error
-	}
-	for first := state.height + 1; first < height; first += miningReplayConcurrency {
-		blocks := make([]fetchedBlock, min(miningReplayConcurrency, height-first))
-		var fetches sync.WaitGroup
-		for i := range blocks {
-			fetches.Go(func() {
-				blocks[i].results, blocks[i].err = c.recoverMiningBlock(ctx, rpc, first+int64(i))
-			})
+	// Keep each applied height so another endpoint can resume at the first gap.
+	for missing := state.height + 1; missing < height; missing++ {
+		results, err := c.recoverMiningBlock(ctx, rpc, missing)
+		if err != nil {
+			return fmt.Errorf("could not recover block %d: %w", missing, err)
 		}
-		fetches.Wait()
-		// Keep each applied height so another endpoint can resume at the first gap.
-		for i, block := range blocks {
-			if block.err != nil {
-				return fmt.Errorf("could not recover block %d: %w", first+int64(i), block.err)
-			}
-			if err := c.applyMiningBlock(ctx, selfMining, state, block.results); err != nil {
-				return err
-			}
+		if err := c.applyMiningBlock(ctx, selfMining, state, results); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -208,16 +191,14 @@ func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, sta
 		queryCtx := metadata.AppendToOutgoingContext(ctx, grpctypes.GRPCBlockHeightHeader, strconv.FormatInt(block.Height, 10))
 		baselineEpoch := epoch
 		if baselineEpoch == nil {
-			epochCtx, cancel := context.WithTimeout(queryCtx, c.miningQueryTimeout())
-			baselineEpoch, err = c.GetCurrentEpoch(epochCtx)
-			cancel()
+			baselineEpoch, err = c.GetCurrentEpoch(queryCtx)
 			if err != nil {
 				return fmt.Errorf("could not load epoch at height %d: %w", block.Height, err)
 			}
 		}
 		owner := c.address.String()
 		started := time.Now()
-		licenses, err := c.GetMiningLicenses(queryCtx, owner, selfMining)
+		licenses, err := c.getMiningLicenses(queryCtx, owner, selfMining, 0)
 		if err != nil {
 			return fmt.Errorf("could not load license snapshot at height %d: %w", block.Height, err)
 		}

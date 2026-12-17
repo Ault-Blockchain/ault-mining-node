@@ -67,14 +67,17 @@ func (delegatedBlockLicenseQuery) DelegatedLicenses(context.Context, *minertypes
 
 type delegatedRestartQuery struct {
 	minertypes.QueryClient
-	epochHeights    []string
-	snapshotHeights []string
-	snapshotTimeout time.Duration
+	epochHeights        []string
+	snapshotHeights     []string
+	epochHasDeadline    bool
+	snapshotHasDeadline bool
+	snapshotDelay       time.Duration
 }
 
 func (q *delegatedRestartQuery) Epoch(ctx context.Context, _ *minertypes.QueryEpochRequest, _ ...grpc.CallOption) (*minertypes.QueryEpochResponse, error) {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	q.epochHeights = append(q.epochHeights, md.Get(grpctypes.GRPCBlockHeightHeader)...)
+	_, q.epochHasDeadline = ctx.Deadline()
 	return &minertypes.QueryEpochResponse{Epoch: 100, Seed: make([]byte, 32), Threshold: make([]byte, 32)}, nil
 }
 
@@ -82,8 +85,13 @@ func (q *delegatedRestartQuery) DelegatedLicenses(ctx context.Context, _ *minert
 	md, _ := metadata.FromOutgoingContext(ctx)
 	height := strings.Join(md.Get(grpctypes.GRPCBlockHeightHeader), ",")
 	q.snapshotHeights = append(q.snapshotHeights, height)
-	if deadline, ok := ctx.Deadline(); ok {
-		q.snapshotTimeout = time.Until(deadline)
+	_, q.snapshotHasDeadline = ctx.Deadline()
+	if q.snapshotDelay > 0 {
+		select {
+		case <-time.After(q.snapshotDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 	}
 	switch height {
 	case "10":
@@ -95,22 +103,14 @@ func (q *delegatedRestartQuery) DelegatedLicenses(ctx context.Context, _ *minert
 	}
 }
 
-func TestMiningReplayFetchesBlocksConcurrentlyAndAppliesThemInOrder(t *testing.T) {
+func TestMiningReplayBootstrapsAtRecoveredEpochBoundary(t *testing.T) {
 	query := &delegatedRestartQuery{}
 	c := &ChainClient{address: make([]byte, 20), grpcEndpoints: []grpcEndpointConfig{{}}, queryClient: query}
 	state := &miningEpochState{cache: newDelegationEventCache(c.address.String(), []uint64{1}), height: 10, rebaseline: true}
-	secondRequest := make(chan struct{}, 1)
-	server := newMiningReplayTestServer(t, 0, func(ctx context.Context, height int64) (*ctypes.ResultBlockResults, error) {
+	server := newMiningReplayTestServer(t, 0, func(_ context.Context, height int64) (*ctypes.ResultBlockResults, error) {
 		result := &ctypes.ResultBlockResults{Height: height}
 		switch height {
-		case 11:
-			select {
-			case <-secondRequest:
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			}
 		case 12:
-			secondRequest <- struct{}{}
 			result.FinalizeBlockEvents = replayTestEpoch("101")
 			result.TxsResults = []*abci.ExecTxResult{{Events: []abci.Event{{
 				Type: minertypes.EventTypeBatchDelegate,
@@ -126,18 +126,46 @@ func TestMiningReplayFetchesBlocksConcurrentlyAndAppliesThemInOrder(t *testing.T
 	})
 	rpc, err := cmthttp.New(server.URL, "/websocket")
 	require.NoError(t, err)
-	// A timer cancels a sequential replay while preserving the normal deadline
-	// seen by the snapshot query on the successful path.
-	ctx, cancel := context.WithCancel(context.Background())
-	timer := time.AfterFunc(2*time.Second, cancel)
-	defer timer.Stop()
-	defer cancel()
-	require.NoError(t, c.replayMiningBlocks(ctx, rpc, false, state, 14))
+	require.NoError(t, c.replayMiningBlocks(context.Background(), rpc, false, state, 14))
 	require.EqualValues(t, 13, state.height)
 	require.EqualValues(t, 102, state.epoch.Epoch)
 	require.ElementsMatch(t, []uint64{2, 7}, state.cache.licenses())
 	require.Equal(t, []string{"12"}, query.snapshotHeights)
-	require.Greater(t, query.snapshotTimeout, 25*time.Second)
+	require.False(t, query.snapshotHasDeadline)
+}
+
+func TestSlowMiningSnapshot(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cancelAfter time.Duration
+	}{
+		{name: "completes past normal query timeout"},
+		{name: "stops when caller cancels", cancelAfter: 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				query := &delegatedRestartQuery{snapshotDelay: 45 * time.Second}
+				c := &ChainClient{address: make([]byte, 20), grpcEndpoints: []grpcEndpointConfig{{}}, queryClient: query, queryTimeout: 30 * time.Second}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if tc.cancelAfter > 0 {
+					timer := time.AfterFunc(tc.cancelAfter, cancel)
+					defer timer.Stop()
+				}
+				state := &miningEpochState{}
+				err := c.applyMiningBlock(ctx, false, state, &ctypes.ResultBlockResults{Height: 10})
+				if tc.cancelAfter > 0 {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Nil(t, state.cache)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, []uint64{1}, state.cache.licenses())
+				require.False(t, query.epochHasDeadline)
+				require.False(t, query.snapshotHasDeadline)
+			})
+		})
+	}
 }
 
 func TestMiningStreamResumesAfterBackfillFailureAndPublishesRecoveredEpoch(t *testing.T) {
@@ -260,7 +288,8 @@ func TestDelegatedMiningRestartsMidEpochAndRebuildsAtNextBoundary(t *testing.T) 
 	require.ElementsMatch(t, []uint64{2, 3}, state.cache.licenses(), "events from the boundary block apply in the following epoch")
 	require.Equal(t, []string{"10"}, query.epochHeights)
 	require.Equal(t, []string{"10", "12"}, query.snapshotHeights)
-	require.Greater(t, query.snapshotTimeout, 40*time.Second)
+	require.False(t, query.epochHasDeadline)
+	require.False(t, query.snapshotHasDeadline)
 }
 
 func TestDelegatedBlockSubscriptionFailsOverAfterStalledHandshake(t *testing.T) {
