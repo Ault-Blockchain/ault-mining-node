@@ -30,11 +30,12 @@ type miningEventCache interface {
 }
 
 type miningEpochState struct {
-	cache          miningEventCache
-	height         int64
-	epoch          *minertypes.QueryEpochResponse
+	cache      miningEventCache
+	height     int64
+	epoch      *minertypes.QueryEpochResponse
+	rebaseline bool
+
 	publishedEpoch *minertypes.QueryEpochResponse
-	rebaseline     bool
 }
 
 // MonitorMiningEpochs publishes indexed licenses on each epoch change for delegated
@@ -179,7 +180,7 @@ func (c *ChainClient) recoverMiningBlock(ctx context.Context, rpc *cmthttp.HTTP,
 	return nil, lastErr
 }
 
-func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, state *miningEpochState, block *ctypes.ResultBlockResults) error {
+func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, state *miningEpochState, block *ctypes.ResultBlockResults) (err error) {
 	epoch, err := epochFromBlock(block.FinalizeBlockEvents)
 	if err != nil {
 		return err
@@ -213,20 +214,16 @@ func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, sta
 		state.rebaseline = epoch == nil
 		log.Printf("Loaded %d mining licenses at block %d in %s", len(licenses), block.Height, time.Since(started).Round(time.Millisecond))
 	}
+	// A failed event can leave partial changes once the cache starts updating.
+	defer func() {
+		if err != nil {
+			*state = miningEpochState{}
+		}
+	}()
 	if epoch != nil {
 		state.cache.advanceEpoch()
 		state.epoch = epoch
 	}
-	if err := state.applyBlockEvents(block); err != nil {
-		// An invalid event may have left the cache partially updated.
-		*state = miningEpochState{}
-		return err
-	}
-	state.height = block.Height
-	return nil
-}
-
-func (state *miningEpochState) applyBlockEvents(block *ctypes.ResultBlockResults) error {
 	for _, tx := range block.TxsResults {
 		if tx == nil {
 			return fmt.Errorf("missing transaction result at height %d", block.Height)
@@ -245,6 +242,7 @@ func (state *miningEpochState) applyBlockEvents(block *ctypes.ResultBlockResults
 	if cache, ok := state.cache.(*selfMiningEventCache); ok {
 		cache.initialBlock = false
 	}
+	state.height = block.Height
 	return nil
 }
 

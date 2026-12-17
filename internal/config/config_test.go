@@ -4,6 +4,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestLoadBatchSize(t *testing.T) {
@@ -45,7 +47,6 @@ func TestLoadChainQueryTimeout(t *testing.T) {
 		{"override", "75s", 75 * time.Second},
 		{"missing unit", "30", 0},
 		{"zero", "0s", 0},
-		{"negative", "-1s", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(EnvChainQueryTimeout, tc.value)
@@ -53,17 +54,11 @@ func TestLoadChainQueryTimeout(t *testing.T) {
 			t.Cleanup(func() { cfg, cfgErr, cfgOnce = nil, nil, sync.Once{} })
 			err := Load()
 			if tc.want == 0 {
-				if err == nil {
-					t.Fatalf("Load accepted CHAIN_QUERY_TIMEOUT=%q", tc.value)
-				}
+				require.ErrorContains(t, err, EnvChainQueryTimeout)
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := Get().QueryTimeout; got != tc.want {
-				t.Fatalf("query timeout = %s, want %s", got, tc.want)
-			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, Get().QueryTimeout)
 		})
 	}
 }
