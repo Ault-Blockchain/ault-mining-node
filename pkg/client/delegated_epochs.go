@@ -192,7 +192,9 @@ func (c *ChainClient) applyMiningBlock(ctx context.Context, selfMining bool, sta
 		queryCtx := metadata.AppendToOutgoingContext(ctx, grpctypes.GRPCBlockHeightHeader, strconv.FormatInt(block.Height, 10))
 		baselineEpoch := epoch
 		if baselineEpoch == nil {
-			baselineEpoch, err = c.GetCurrentEpoch(queryCtx)
+			epochCtx, cancel := context.WithTimeout(queryCtx, c.miningQueryTimeout())
+			baselineEpoch, err = c.GetCurrentEpoch(epochCtx)
+			cancel()
 			if err != nil {
 				return fmt.Errorf("could not load epoch at height %d: %w", block.Height, err)
 			}

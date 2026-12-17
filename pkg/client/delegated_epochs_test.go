@@ -67,17 +67,19 @@ func (delegatedBlockLicenseQuery) DelegatedLicenses(context.Context, *minertypes
 
 type delegatedRestartQuery struct {
 	minertypes.QueryClient
-	epochHeights     []string
-	snapshotHeights  []string
-	epochHasDeadline bool
-	snapshotTimeout  time.Duration
-	snapshotDelay    time.Duration
+	epochHeights    []string
+	snapshotHeights []string
+	epochTimeout    time.Duration
+	snapshotTimeout time.Duration
+	snapshotDelay   time.Duration
 }
 
 func (q *delegatedRestartQuery) Epoch(ctx context.Context, _ *minertypes.QueryEpochRequest, _ ...grpc.CallOption) (*minertypes.QueryEpochResponse, error) {
 	md, _ := metadata.FromOutgoingContext(ctx)
 	q.epochHeights = append(q.epochHeights, md.Get(grpctypes.GRPCBlockHeightHeader)...)
-	_, q.epochHasDeadline = ctx.Deadline()
+	if deadline, ok := ctx.Deadline(); ok {
+		q.epochTimeout = time.Until(deadline)
+	}
 	return &minertypes.QueryEpochResponse{Epoch: 100, Seed: make([]byte, 32), Threshold: make([]byte, 32)}, nil
 }
 
@@ -234,7 +236,7 @@ func TestDelegatedMiningRestartsMidEpochAndRebuildsAtNextBoundary(t *testing.T) 
 
 func testDelegatedMiningRestart(t *testing.T) {
 	query := &delegatedRestartQuery{snapshotDelay: 20 * time.Second}
-	c := &ChainClient{address: make([]byte, 20), grpcEndpoints: []grpcEndpointConfig{{}}, queryClient: query}
+	c := &ChainClient{address: make([]byte, 20), grpcEndpoints: []grpcEndpointConfig{{}}, queryClient: query, queryTimeout: 35 * time.Second}
 	state := &miningEpochState{}
 	ctx := context.Background()
 
@@ -267,8 +269,8 @@ func testDelegatedMiningRestart(t *testing.T) {
 	require.ElementsMatch(t, []uint64{2, 3, 12}, state.cache.licenses(), "events from the boundary block apply in the following epoch")
 	require.Equal(t, []string{"10"}, query.epochHeights)
 	require.Equal(t, []string{"10", "10", "12", "12"}, query.snapshotHeights)
-	require.False(t, query.epochHasDeadline)
-	require.Equal(t, 30*time.Second, query.snapshotTimeout)
+	require.Equal(t, 35*time.Second, query.epochTimeout)
+	require.Equal(t, 35*time.Second, query.snapshotTimeout)
 }
 
 func TestDelegatedBlockSubscriptionFailsOverAfterStalledHandshake(t *testing.T) {
