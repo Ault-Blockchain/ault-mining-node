@@ -128,7 +128,28 @@ aultd tx miner delegate-mining $OPERATOR 1 2 3 \
 ./aultmined mine --yes
 ```
 
-### Scenario 3: API Testing
+### Scenario 3: Mining Agent
+
+dev0 stays the operator and its key stays in the `aultd` keyring; the miner signs with a mining agent key. Run Scenario 2 first, or otherwise give dev0 licenses, an opened account and a registered VRF key (`aultd tx miner set-owner-vrf-key <vrf-public-key-hex> --auto-pop --query-nonce --from dev0`).
+
+```bash
+OPERATOR=$(aultd keys show dev0 -a --keyring-backend test)
+
+# Generate the agent key (0600 file) and approve it as dev0's mining agent
+./aultmined keygen --output mining-agent.key
+aultd tx agent approve <agent-public-key-hex> --mining \
+  --from dev0 --keyring-backend test \
+  --gas=200000 --gas-prices=10000000aault -y
+aultd q agent agent $OPERATOR <agent-address>
+
+export MINER_OPERATOR_KEY="$(cat mining-agent.key)"
+export MINER_OPERATOR_ADDRESS="$OPERATOR"
+./aultmined mine --yes
+```
+
+Startup logs show `Mining agent address: ...`, and successful batches are credited to dev0. Without the approval the miner exits with the `aultd tx agent approve` command; `./aultmined set-key` refuses to run with the agent key.
+
+### Scenario 4: API Testing
 
 ```bash
 # Start miner
@@ -145,7 +166,8 @@ curl http://localhost:8080/health | jq
 
 | Variable             | Default                 | Description                                     |
 | -------------------- | ----------------------- | ----------------------------------------------- |
-| `MINER_OPERATOR_KEY` | (required)              | Account private key (hex)                       |
+| `MINER_OPERATOR_KEY` | (required)              | Signing private key (hex): mining agent key, or operator key without `MINER_OPERATOR_ADDRESS` |
+| `MINER_OPERATOR_ADDRESS` | -                   | Operator address; enables mining agent mode     |
 | `MINER_VRF_KEY`      | (required)              | VRF private key (hex)                           |
 | `CHAIN_GRPC`         | `localhost:9090`        | gRPC endpoint(s), comma-separated for fallback  |
 | `CHAIN_GRPC_TLS`     | `false`                 | Require TLS for all gRPC endpoints              |
@@ -204,8 +226,12 @@ export MINER_OPERATOR_KEY=$(aultd keys export dev0 --unsafe --unarmored-hex --ke
 ### "VRF key not registered on chain"
 
 ```bash
-./aultmined set-key
+./aultmined set-key   # with the operator key; in mining agent mode use the printed aultd command
 ```
+
+### "is not a mining agent of operator"
+
+Approve the key with the operator, using the command in the error, then restart the miner.
 
 ### "No licenses found"
 

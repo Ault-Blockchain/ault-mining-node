@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -12,15 +13,16 @@ import (
 
 // Environment variable names
 const (
-	EnvOperatorKey  = "MINER_OPERATOR_KEY"
-	EnvVRFKey       = "MINER_VRF_KEY"
-	EnvChainGRPC    = "CHAIN_GRPC"
-	EnvChainGRPCTLS = "CHAIN_GRPC_TLS"
-	EnvChainRPC     = "CHAIN_RPC"
-	EnvChainID      = "CHAIN_ID"
-	EnvAPIPort      = "MINER_API_PORT"
-	EnvBatchSize    = "MINER_BATCH_SIZE"
-	EnvDataDir      = "MINER_DATA_DIR"
+	EnvOperatorKey     = "MINER_OPERATOR_KEY"
+	EnvOperatorAddress = "MINER_OPERATOR_ADDRESS"
+	EnvVRFKey          = "MINER_VRF_KEY"
+	EnvChainGRPC       = "CHAIN_GRPC"
+	EnvChainGRPCTLS    = "CHAIN_GRPC_TLS"
+	EnvChainRPC        = "CHAIN_RPC"
+	EnvChainID         = "CHAIN_ID"
+	EnvAPIPort         = "MINER_API_PORT"
+	EnvBatchSize       = "MINER_BATCH_SIZE"
+	EnvDataDir         = "MINER_DATA_DIR"
 
 	EnvChainQueryTimeout = "CHAIN_QUERY_TIMEOUT"
 )
@@ -39,17 +41,18 @@ const (
 
 // Config holds all miner configuration values
 type Config struct {
-	GRPCEndpoint   string
-	GRPCRequireTLS bool // Require TLS for every CHAIN_GRPC endpoint (no plaintext fallback)
-	RPCEndpoint    string
-	QueryTimeout   time.Duration
-	ChainID        string
-	APIPort        string
-	OperatorKey    string
-	VRFKey         string
-	BatchSize      int    // Max submissions per batch, bounded by the chain limit
-	DataDir        string // Data directory for keys
-	AutoMode       bool   // True if no operator/VRF keys set (auto-generate on fly.io)
+	GRPCEndpoint    string
+	GRPCRequireTLS  bool // Require TLS for every CHAIN_GRPC endpoint (no plaintext fallback)
+	RPCEndpoint     string
+	QueryTimeout    time.Duration
+	ChainID         string
+	APIPort         string
+	OperatorKey     string // Signing key: the mining agent key when OperatorAddress names another account
+	OperatorAddress string // Operator (miner) address; empty means the signing key's own address
+	VRFKey          string
+	BatchSize       int    // Max submissions per batch, bounded by the chain limit
+	DataDir         string // Data directory for keys
+	AutoMode        bool   // True if no operator/VRF keys set (auto-generate on fly.io)
 }
 
 var (
@@ -92,17 +95,18 @@ func Load() error {
 		vrfKey := os.Getenv(EnvVRFKey)
 
 		cfg = &Config{
-			GRPCEndpoint:   getEnvOrDefault(EnvChainGRPC, DefaultGRPCEndpoint),
-			GRPCRequireTLS: grpcRequireTLS,
-			RPCEndpoint:    getEnvOrDefault(EnvChainRPC, DefaultRPCEndpoint),
-			QueryTimeout:   queryTimeout,
-			ChainID:        getEnvOrDefault(EnvChainID, DefaultChainID),
-			APIPort:        getEnvOrDefault(EnvAPIPort, DefaultAPIPort),
-			OperatorKey:    operatorKey,
-			VRFKey:         vrfKey,
-			BatchSize:      batchSize,
-			DataDir:        getEnvOrDefault(EnvDataDir, DefaultDataDir),
-			AutoMode:       operatorKey == "" && vrfKey == "",
+			GRPCEndpoint:    getEnvOrDefault(EnvChainGRPC, DefaultGRPCEndpoint),
+			GRPCRequireTLS:  grpcRequireTLS,
+			RPCEndpoint:     getEnvOrDefault(EnvChainRPC, DefaultRPCEndpoint),
+			QueryTimeout:    queryTimeout,
+			ChainID:         getEnvOrDefault(EnvChainID, DefaultChainID),
+			APIPort:         getEnvOrDefault(EnvAPIPort, DefaultAPIPort),
+			OperatorKey:     operatorKey,
+			OperatorAddress: strings.TrimSpace(os.Getenv(EnvOperatorAddress)),
+			VRFKey:          vrfKey,
+			BatchSize:       batchSize,
+			DataDir:         getEnvOrDefault(EnvDataDir, DefaultDataDir),
+			AutoMode:        operatorKey == "" && vrfKey == "",
 		}
 	})
 	return cfgErr

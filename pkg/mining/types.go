@@ -31,6 +31,7 @@ type MinerManager struct {
 // This allows for dependency injection and testing
 type ChainClient interface {
 	GetOwnerAddress() (sdk.AccAddress, error)
+	UsesMiningAgent() bool
 	GetOwnerKeyInfo(ctx context.Context, owner string) (*minertypes.QueryOwnerKeyResponse, error)
 	GetLicenseMinerInfo(ctx context.Context, licenseID uint64) (*minertypes.QueryLicenseMinerInfoResponse, error)
 	GetMiningLicenses(ctx context.Context, miner string, selfMining bool) ([]uint64, error)

@@ -176,6 +176,10 @@ func (m *MinerManager) mineEpoch(ctx context.Context, epochInfo *minertypes.Quer
 		log.Printf("Mining session started at epoch %d", epochInfo.Epoch)
 	}
 
+	if !m.chainClient.UsesMiningAgent() {
+		log.Printf("WARNING: the operator's own key signs on this mining host; anyone who copies it controls the account (commission, recipient, licenses, funds). Approve a mining agent and set %s (see README)", config.EnvOperatorAddress)
+	}
+
 	eligibleLicenses := m.licenseSnapshot()
 	if len(eligibleLicenses) == 0 {
 		log.Printf("No eligible licenses for epoch %d", epochInfo.Epoch)
@@ -447,7 +451,7 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 		} else if strings.Contains(err.Error(), "VRF verification failed") {
 			log.Printf("🔍 Debug: VRF verification failed for some proofs")
 			reason = "vrf_verification_failed"
-		} else if strings.Contains(err.Error(), "key too young") || strings.Contains(err.Error(), "key registered at epoch") {
+		} else if strings.Contains(err.Error(), "key too young") || strings.Contains(err.Error(), "key registered at epoch") || strings.Contains(err.Error(), "VRF key not yet valid") {
 			log.Printf("⏱️  VRF key is too young - must wait a few epochs after registration before mining")
 			reason = "key_too_young"
 		} else if strings.Contains(err.Error(), "transaction not confirmed") {
@@ -466,6 +470,12 @@ func (m *MinerManager) submitBatchWork(ctx context.Context, workResults []minert
 			// send_failed so that reason stays a genuine fault signal.
 			log.Printf("💡 Account sequence contention - another node may be signing with the same key")
 			reason = "sequence_mismatch"
+		} else if strings.Contains(err.Error(), "agent not found") || strings.Contains(err.Error(), "not allowed for agent tx") || strings.Contains(err.Error(), "cannot sign msg type") {
+			log.Printf("💡 This key is not the operator's current mining agent - approve it with: aultd tx agent approve <agent-pubkey> --mining --from <operator-key>")
+			reason = "agent_not_authorized"
+		} else if strings.Contains(err.Error(), "timeout timestamp:") || strings.Contains(err.Error(), "timeout_timestamp that has already passed") || strings.Contains(err.Error(), "unordered tx ttl exceeds") {
+			log.Printf("⏱️  Agent tx timeout rejected by the chain - sync the host clock (NTP)")
+			reason = "agent_tx_timeout"
 		} else if strings.Contains(err.Error(), "epoch outside submission window") {
 			log.Printf("⏱️  Submission window already closed for target epoch - check broadcast latency and window params")
 			reason = "epoch_out_of_window"

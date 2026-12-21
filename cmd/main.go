@@ -62,36 +62,44 @@ func init() {
 }
 
 func keygenCmd() *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "keygen",
-		Short: "Generate a new operator wallet keypair",
-		Long: `Generate a new secp256k1 keypair for the operator wallet.
+		Short: "Generate a mining agent (signing) key",
+		Long: `Generate a new secp256k1 signing key for the miner.
 
-The output includes:
-- Private key (32 bytes hex) - Set as MINER_OPERATOR_KEY environment variable
-- Bech32 address - Use for delegation and funding
-- EVM address (0x...) - For EVM-compatible tools
+The private key is written to the --output file and is never printed. On Unix
+the file is owner read/write only; on Windows it inherits the folder's
+permissions. The output includes:
+- Public key (33 bytes compressed hex) - Approve it as the operator's mining agent
+- Bech32 and EVM addresses of the key
 
 Example:
-  aultmined keygen
-  export MINER_OPERATOR_KEY="<private-key-hex>"`,
+  aultmined keygen --output mining-agent.key
+  aultd tx agent approve <public-key-hex> --mining --from <operator-key>
+  export MINER_OPERATOR_KEY="$(cat mining-agent.key)"
+  export MINER_OPERATOR_ADDRESS="<operator-address>"`,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			output, _ := cmd.Flags().GetString("output")
 			privKey, err := ethsecp256k1.GenerateKey()
 			if err != nil {
 				return fmt.Errorf("failed to generate key: %w", err)
 			}
+			if err := storage.WriteKeyFile(output, hex.EncodeToString(privKey.Bytes())); err != nil {
+				return err
+			}
 			pubKey := privKey.PubKey()
 			address := sdk.AccAddress(pubKey.Address())
 			evmAddr := common.BytesToAddress([]byte(pubKey.Address()))
-
-			privKeyHex := hex.EncodeToString(privKey.Bytes())
+			pubKeyHex := hex.EncodeToString(pubKey.Bytes())
 
 			fmt.Println("========================================")
-			fmt.Println("Operator Wallet Generated (secp256k1)")
+			fmt.Println("Mining Agent Key Generated (secp256k1)")
 			fmt.Println("========================================")
 			fmt.Println()
-			fmt.Println("Private Key (32 bytes, hex):")
-			fmt.Println(privKeyHex)
+			fmt.Printf("Private key saved to %s\n", output)
+			fmt.Println()
+			fmt.Println("Public Key (33 bytes compressed, hex):")
+			fmt.Println(pubKeyHex)
 			fmt.Println()
 			fmt.Println("Bech32 Address:")
 			fmt.Println(address.String())
@@ -103,17 +111,22 @@ Example:
 			fmt.Println("Setup Instructions:")
 			fmt.Println("========================================")
 			fmt.Println()
-			fmt.Println("1. Set the private key as environment variable:")
-			fmt.Printf("   export MINER_OPERATOR_KEY=\"%s\"\n", privKeyHex)
+			fmt.Println("1. Approve this key as your operator's mining agent, signing with the")
+			fmt.Println("   operator key on another machine (not on the mining host):")
+			fmt.Printf("   aultd tx agent approve %s --mining --from <operator-key>\n", pubKeyHex)
 			fmt.Println()
-			fmt.Println("2. Delegate your licenses to this address")
-			fmt.Println(address.String())
+			fmt.Println("2. Configure the miner:")
+			fmt.Printf("   export %s=\"$(cat %s)\"\n", config.EnvOperatorKey, output)
+			fmt.Printf("   export %s=\"<operator-address>\"\n", config.EnvOperatorAddress)
 			fmt.Println()
-			fmt.Println("IMPORTANT: Keep your private key secure!")
+			fmt.Println("The mining agent only submits mining work and needs no funds.")
+			fmt.Println("Never use a funded or main wallet as the operator or agent on a mining host.")
 
 			return nil
 		},
 	}
+	cmd.Flags().String("output", "mining-agent.key", "file to write the private key to; must not exist")
+	return cmd
 }
 
 func vrfKeygenCmd() *cobra.Command {
@@ -179,7 +192,7 @@ func setKeyCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:     "set-key",
 		Short:   "Set the owner's VRF key on-chain",
-		Long:    `Set or update the VRF key for the owner. Uses MINER_VRF_KEY environment variable.`,
+		Long:    `Set or update the VRF key for the owner. Uses MINER_VRF_KEY environment variable. Must run with the operator's own key, not a mining agent key.`,
 		PreRunE: loadConfig,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// Load VRF key from environment
@@ -194,6 +207,9 @@ func setKeyCmd() *cobra.Command {
 				return fmt.Errorf("failed to create chain client: %w", err)
 			}
 			defer chainClient.Close()
+			if chainClient.UsesMiningAgent() {
+				return fmt.Errorf("set-key needs the operator's own key, but MINER_OPERATOR_KEY is a mining agent key. %s", chainClient.VRFKeyRegistrationHint(vrfPubKey))
+			}
 
 			// Get owner address from operator key
 			ownerAddr, err := chainClient.GetOwnerAddress()
@@ -303,7 +319,7 @@ func mineCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "mine",
 		Short:   "Start mining delegated licenses or self-mine owned licenses",
-		Long:    `Start the mining client with an operator wallet to mine delegated licenses. Use --self-mining with a license owner wallet to mine only owned licenses that are not delegated away.`,
+		Long:    `Start the mining client for an operator to mine delegated licenses. Use --self-mining for a license owner to mine only owned licenses that are not delegated away. Set MINER_OPERATOR_ADDRESS to sign with the operator's mining agent key instead of the operator key.`,
 		PreRunE: loadConfig,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			log.Printf("aultmined %s", version.String())
@@ -331,14 +347,10 @@ func mineCmd() *cobra.Command {
 					log.Println("Loaded existing keys from storage")
 					operatorKeyHex = stored.OperatorKeyHex
 					vrfKeyHex = stored.VRFKeyHex
-					ownerAddr, err = storage.DeriveAddressFromKey(operatorKeyHex)
-					if err != nil {
-						return fmt.Errorf("failed to derive address from stored key: %w", err)
-					}
 				} else {
 					// Generate new keys
-					log.Println("Generating new operator wallet...")
-					opKey, addr, err := storage.GenerateOperatorKey()
+					log.Println("Generating new signing key...")
+					opKey, _, err := storage.GenerateOperatorKey()
 					if err != nil {
 						return fmt.Errorf("failed to generate operator key: %w", err)
 					}
@@ -361,12 +373,12 @@ func mineCmd() *cobra.Command {
 
 					operatorKeyHex = opKey
 					vrfKeyHex = vrfPriv
-					ownerAddr = addr
-					log.Printf("Keys generated and saved. Operator address: %s", addr.String())
+					log.Printf("Keys generated and saved to %s", storage.KeysPath(cfg.DataDir))
 				}
 
-				// Create chain client with auto-generated keys
-				chainClient, err = client.NewChainClientWithKey(operatorKeyHex)
+				// Create chain client with auto-generated keys; with
+				// MINER_OPERATOR_ADDRESS the stored key is the mining agent key.
+				chainClient, err = client.NewChainClientWithKey(operatorKeyHex, cfg.OperatorAddress)
 				if err != nil {
 					return fmt.Errorf("failed to create chain client: %w", err)
 				}
@@ -380,9 +392,9 @@ func mineCmd() *cobra.Command {
 				if err != nil {
 					return fmt.Errorf("failed to create chain client: %w", err)
 				}
-				ownerAddr, _ = chainClient.GetOwnerAddress()
 			}
 			defer chainClient.Close()
+			ownerAddr, _ = chainClient.GetOwnerAddress()
 
 			newManager := func(licenses []uint64) (*mining.MinerManager, error) {
 				if continuous {
@@ -472,6 +484,11 @@ func mineCmd() *cobra.Command {
 						time.Sleep(30 * time.Second)
 						continue
 					}
+					if err := chainClient.EnsureMiningAgent(ctx); err != nil {
+						log.Printf("Mining agent is not ready (will retry): %v", err)
+						time.Sleep(30 * time.Second)
+						continue
+					}
 
 					// Check if VRF already registered and matches local key
 					if !vrfRegistered {
@@ -483,7 +500,18 @@ func mineCmd() *cobra.Command {
 							continue
 						}
 
-						keyInfo, _ := chainClient.GetOwnerKeyInfo(ctx, ownerAddr.String())
+						keyInfo, err := chainClient.GetOwnerKeyInfo(ctx, ownerAddr.String())
+						if err != nil {
+							log.Printf("Failed to query the operator's VRF key (will retry): %v", err)
+							time.Sleep(30 * time.Second)
+							continue
+						}
+						if chainClient.UsesMiningAgent() && (keyInfo == nil || !bytes.Equal(keyInfo.VrfPubkey, vrfPubBytes)) {
+							// Only the operator key can register VRF keys.
+							log.Printf("VRF key %s is not registered for operator %s (will retry). %s", vrfPubKeyHex, ownerAddr.String(), chainClient.VRFKeyRegistrationHint(vrfPubBytes))
+							time.Sleep(30 * time.Second)
+							continue
+						}
 						if keyInfo != nil && len(keyInfo.VrfPubkey) == 32 {
 							// On-chain key exists - check if it matches local key
 							if bytes.Equal(keyInfo.VrfPubkey, vrfPubBytes) {
@@ -540,6 +568,9 @@ func mineCmd() *cobra.Command {
 			if err := chainClient.EnsureAccountOpened(ctx); err != nil {
 				return err
 			}
+			if err := chainClient.EnsureMiningAgent(ctx); err != nil {
+				return err
+			}
 			log.Println("Initializing Ault Miner...")
 			manager, err := newManager(nil)
 			if err != nil {
@@ -549,10 +580,10 @@ func mineCmd() *cobra.Command {
 			// Verify VRF key is registered on chain and matches local key
 			keyInfo, err := chainClient.GetOwnerKeyInfo(context.Background(), ownerAddr.String())
 			if err != nil || keyInfo == nil || len(keyInfo.VrfPubkey) == 0 {
-				return fmt.Errorf("VRF key not registered on chain. Run: ./aultmined set-key")
+				return fmt.Errorf("VRF key not registered on chain. %s", chainClient.VRFKeyRegistrationHint(manager.GetVRFPubKey()))
 			}
 			if !bytes.Equal(keyInfo.VrfPubkey, manager.GetVRFPubKey()) {
-				return fmt.Errorf("local VRF key does not match chain key. Run: ./aultmined set-key")
+				return fmt.Errorf("local VRF key does not match chain key. %s", chainClient.VRFKeyRegistrationHint(manager.GetVRFPubKey()))
 			}
 			log.Printf("VRF key verified (nonce: %d)", keyInfo.Nonce)
 

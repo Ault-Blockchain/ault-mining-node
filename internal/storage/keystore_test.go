@@ -3,6 +3,8 @@ package storage
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -62,11 +64,24 @@ func TestLoadKeysInvalidOperatorKey(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestDeriveAddressFromKeyMatchesGenerate(t *testing.T) {
-	opKey, addr, err := GenerateOperatorKey()
+func TestWriteKeyFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mining-agent.key")
+	opKey, _, err := GenerateOperatorKey()
 	require.NoError(t, err)
 
-	derived, err := DeriveAddressFromKey(opKey)
+	require.NoError(t, WriteKeyFile(path, opKey))
+	data, err := os.ReadFile(path)
 	require.NoError(t, err)
-	assert.Equal(t, addr.String(), derived.String())
+	assert.Equal(t, opKey, string(data))
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	}
+
+	// An existing key is never overwritten.
+	require.Error(t, WriteKeyFile(path, "00"))
+	data, err = os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, opKey, string(data))
 }

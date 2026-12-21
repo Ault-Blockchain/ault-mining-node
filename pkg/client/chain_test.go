@@ -3,6 +3,8 @@ package client
 import (
 	"testing"
 
+	sdk "github.com/cosmos/cosmos-sdk/types"
+
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -49,4 +51,55 @@ func TestParseGRPCEndpointsRequireTLS(t *testing.T) {
 
 	_, err = parseGRPCEndpoints("a.example:9090, grpc://b.example:9090", true)
 	require.Error(t, err)
+}
+
+func TestResolveSigner(t *testing.T) {
+	key := sdk.AccAddress([]byte("signing_key_________"))
+	operator := sdk.AccAddress([]byte("operator_address____"))
+	for _, tc := range []struct {
+		name         string
+		operatorAddr string
+		wantOperator sdk.AccAddress
+		wantAgent    sdk.AccAddress
+		wantErr      bool
+	}{
+		{name: "unset keeps operator key", wantOperator: key},
+		{name: "own address keeps operator key", operatorAddr: key.String(), wantOperator: key},
+		{name: "other operator uses mining agent", operatorAddr: operator.String(), wantOperator: operator, wantAgent: key},
+		{name: "invalid address", operatorAddr: "not-an-address", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotOperator, gotAgent, err := resolveSigner(key, tc.operatorAddr)
+			if tc.wantErr {
+				require.ErrorContains(t, err, "MINER_OPERATOR_ADDRESS")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantOperator, gotOperator)
+			assert.Equal(t, tc.wantAgent, gotAgent)
+		})
+	}
+}
+
+func TestAgentRejectionClassification(t *testing.T) {
+	for _, tc := range []struct {
+		raw                         string
+		permanent, expired, replays bool
+	}{
+		{raw: "agent not found", permanent: true},
+		{raw: "msg type *types.MsgSend is not allowed for agent tx: message type not allowed for agent tx", permanent: true},
+		{raw: "AGENT_TYPE_UNSPECIFIED cannot sign msg type *types.MsgBatchSubmitWork: message type not allowed for agent tx", permanent: true},
+		{raw: "master account is not opened for fee-free transactions: account not opened", permanent: true},
+		{raw: "unordered tx ttl exceeds 5m0s: agent transaction is invalid", permanent: true},
+		{raw: "block time: 2026-01-01 00:01:00 +0000 UTC, timeout timestamp: 2026-01-01 00:00:00 +0000 UTC: tx timeout", permanent: true, expired: true},
+		{raw: "agent tx contains timeout_timestamp that has already passed: agent transaction is invalid", permanent: true, expired: true},
+		{raw: "sender ault1xyz has already used timeout 1767225600000000000: unordered nonce already used (replay)", replays: true},
+		{raw: "tx already exists in cache"},
+		{raw: "rate limit exceeded"},
+		{raw: "duplicate work submission"},
+	} {
+		assert.Equal(t, tc.permanent, isPermanentAgentRejection(tc.raw), tc.raw)
+		assert.Equal(t, tc.expired, isAgentTxExpired(tc.raw), tc.raw)
+		assert.Equal(t, tc.replays, isUnorderedNonceReplay(tc.raw), tc.raw)
+	}
 }

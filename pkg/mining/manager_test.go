@@ -7,7 +7,9 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	stdlog "log"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ProtonMail/go-ecvrf/ecvrf"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zeebo/blake3"
@@ -52,6 +55,12 @@ type fakeChainClient struct {
 	miningLicenses    func(context.Context, bool) ([]uint64, error)
 	miningEpochs      func(context.Context, bool, func(*minertypes.QueryEpochResponse, time.Time, []uint64)) error
 	latestBlockTime   func(context.Context) (time.Time, error)
+	miningAgent       bool
+	submitErr         error
+}
+
+func (f *fakeChainClient) UsesMiningAgent() bool {
+	return f.miningAgent
 }
 
 func (f *fakeChainClient) GetOwnerAddress() (sdk.AccAddress, error) {
@@ -99,6 +108,9 @@ func (f *fakeChainClient) BatchSubmitWork(ctx context.Context, workResults []min
 	defer f.mu.Unlock()
 	copied := append([]minertypes.WorkSubmission(nil), workResults...)
 	f.submissions = append(f.submissions, copied)
+	if f.submitErr != nil {
+		return "", f.submitErr
+	}
 	return "txhash", nil
 }
 
@@ -349,6 +361,79 @@ func TestProcessEpochJumpsToCurrentEpoch(t *testing.T) {
 		})
 	}
 	assert.Len(t, chainClient.submissions, 1)
+}
+
+func TestMineEpochWarnsWhileOperatorKeySigns(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		miningAgent bool
+		wantWarning bool
+	}{
+		{name: "operator key", wantWarning: true},
+		{name: "mining agent", miningAgent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			prev := stdlog.Writer()
+			stdlog.SetOutput(&logs)
+			t.Cleanup(func() { stdlog.SetOutput(prev) })
+
+			manager := &MinerManager{
+				chainClient: &fakeChainClient{miningAgent: tc.miningAgent},
+				stats:       &MiningStats{LicenseStats: map[uint64]*LicenseStats{}},
+			}
+			// Warn on every epoch, not only at startup.
+			for epoch := uint64(1); epoch <= 2; epoch++ {
+				manager.mineEpoch(context.Background(), &minertypes.QueryEpochResponse{Epoch: epoch, Seed: make([]byte, 32)})
+			}
+			want := 0
+			if tc.wantWarning {
+				want = 2
+			}
+			assert.Equal(t, want, strings.Count(logs.String(), config.EnvOperatorAddress))
+		})
+	}
+}
+
+func TestSubmitBatchWorkClassifiesAgentFailures(t *testing.T) {
+	for _, tc := range []struct {
+		err  string
+		want string
+	}{
+		{err: "agent tx rejected code=3: agent not found", want: "agent_not_authorized"},
+		{err: "agent tx rejected code=9: AGENT_TYPE_UNSPECIFIED cannot sign msg type *types.MsgBatchSubmitWork: message type not allowed for agent tx", want: "agent_not_authorized"},
+		{err: "agent tx rejected code=42: block time: 2026-01-01 00:01:00 +0000 UTC, timeout timestamp: 2026-01-01 00:00:00 +0000 UTC: tx timeout", want: "agent_tx_timeout"},
+		{err: "agent tx rejected code=10: unordered tx ttl exceeds 5m0s: agent transaction is invalid", want: "agent_tx_timeout"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			manager := &MinerManager{
+				chainClient: &fakeChainClient{submitErr: errors.New(tc.err)},
+				stats:       &MiningStats{LicenseStats: map[uint64]*LicenseStats{}},
+			}
+			before := submitFailures(t, tc.want)
+			manager.submitBatchWork(context.Background(), []minertypes.WorkSubmission{{LicenseId: 1, Epoch: 1}})
+			assert.Equal(t, before+1, submitFailures(t, tc.want))
+		})
+	}
+}
+
+// submitFailures reads miner_submit_failures_total for reason.
+func submitFailures(t *testing.T, reason string) float64 {
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+	for _, family := range families {
+		if family.GetName() != "miner_submit_failures_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				if label.GetName() == "reason" && label.GetValue() == reason {
+					return metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	return 0
 }
 
 func TestProcessEpochSplitsBatchesAtChainLimit(t *testing.T) {
