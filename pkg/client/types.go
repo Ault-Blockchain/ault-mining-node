@@ -15,6 +15,7 @@ import (
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 
 	accountxtypes "github.com/Ault-Blockchain/ault/v2/x/accountx/types"
+	agenttypes "github.com/Ault-Blockchain/ault/v2/x/agent/types"
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
@@ -26,6 +27,7 @@ type ChainClient struct {
 	licenseClient     licensetypes.QueryClient
 	authClient        authtypes.QueryClient
 	accountxClient    accountxtypes.QueryClient
+	agentClient       agenttypes.QueryClient
 	txClient          txtypes.ServiceClient
 	grpcEndpoints     []grpcEndpointConfig
 	rpcEndpoints      []string
@@ -34,9 +36,12 @@ type ChainClient struct {
 	chainID           string
 	queryTimeout      time.Duration
 
-	// Operator key for signing
-	privKey cryptotypes.PrivKey
-	address sdk.AccAddress
+	// privKey signs every tx. address is the operator (miner) address used in
+	// messages and queries. agentAddress is set in mining agent mode, when
+	// privKey belongs to the operator's mining agent instead of the operator.
+	privKey      cryptotypes.PrivKey
+	address      sdk.AccAddress
+	agentAddress sdk.AccAddress
 
 	// signing/encoding
 	interfaceRegistry codectypes.InterfaceRegistry

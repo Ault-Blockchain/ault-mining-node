@@ -4,10 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	accountxtypes "github.com/Ault-Blockchain/ault/v2/x/accountx/types"
+	agenttypes "github.com/Ault-Blockchain/ault/v2/x/agent/types"
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -52,6 +57,59 @@ func (c *ChainClient) EnsureAccountOpened(ctx context.Context) error {
 		return fmt.Errorf("operator account is not opened for fee-free transactions: run aultd tx accountx open-account %s <fee-denom> --from <funded-wallet> --chain-id %s --node <rpc-endpoint>; query accountx params for the opening fee", c.address.String(), c.chainID)
 	}
 	return nil
+}
+
+// EnsureMiningAgent checks, in mining agent mode, that the operator has
+// approved the signing key as an agent. The agent query of the ault version
+// this client builds against does not return agent_type, so a general agent
+// passes here and the chain rejects its work submissions instead.
+func (c *ChainClient) EnsureMiningAgent(ctx context.Context) error {
+	if !c.UsesMiningAgent() {
+		return nil
+	}
+	var notFound bool
+	resp, err := queryWithEndpointRotation(ctx, c, func() (*agenttypes.QueryAgentResponse, error) {
+		resp, err := c.agentClient.Agent(ctx, &agenttypes.QueryAgentRequest{
+			MasterAddress: c.address.String(),
+			AgentAddress:  c.agentAddress.String(),
+		})
+		// NotFound is deterministic; do not retry it on this or another endpoint.
+		notFound = status.Code(err) == codes.NotFound
+		if notFound {
+			return nil, nil
+		}
+		return resp, err
+	})
+	if notFound {
+		if role := c.signingKeyMinerRole(ctx); role != "" {
+			return fmt.Errorf("%s %s, so the chain will not approve it as a mining agent: this key is or was a miner; generate a new agent key (auto mode: delete keys.json or use a new volume)", c.agentAddress.String(), role)
+		}
+		return fmt.Errorf("%s is not a mining agent of operator %s: approve it with the operator key: %s", c.agentAddress.String(), c.address.String(), c.miningAgentApproveCommand())
+	}
+	if err != nil {
+		return fmt.Errorf("failed to query mining agent: %w", err)
+	}
+	if resp == nil || resp.Agent == nil {
+		return fmt.Errorf("empty mining agent response")
+	}
+	if !resp.Agent.ExpiresAt.IsZero() {
+		log.Printf("Mining agent expires at %s; approve a new one before then", resp.Agent.ExpiresAt.Format(time.RFC3339))
+	}
+	return nil
+}
+
+// signingKeyMinerRole returns why the chain refuses the signing key as a mining
+// agent ("has a VRF key" or "is a registered operator"), or "" if neither applies
+// or the queries fail.
+func (c *ChainClient) signingKeyMinerRole(ctx context.Context) string {
+	agent := c.agentAddress.String()
+	if info, err := c.GetOwnerKeyInfo(ctx, agent); err == nil && info != nil && len(info.VrfPubkey) != 0 {
+		return "has a VRF key"
+	}
+	if _, err := c.queryClient.OperatorInfo(ctx, &minertypes.QueryOperatorInfoRequest{Operator: agent}); err == nil {
+		return "is a registered operator"
+	}
+	return ""
 }
 
 // queryWithEndpointRotation retries fn on the current gRPC endpoint and

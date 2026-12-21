@@ -26,6 +26,7 @@ import (
 	"github.com/cosmos/cosmos-sdk/codec"
 	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	sdkerrors "github.com/cosmos/cosmos-sdk/types/errors"
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	signingtypes "github.com/cosmos/cosmos-sdk/types/tx/signing"
 	authsigning "github.com/cosmos/cosmos-sdk/x/auth/signing"
@@ -37,6 +38,7 @@ import (
 
 	"github.com/Ault-Blockchain/ault-miner-node/internal/config"
 	accountxtypes "github.com/Ault-Blockchain/ault/v2/x/accountx/types"
+	agenttypes "github.com/Ault-Blockchain/ault/v2/x/agent/types"
 	licensetypes "github.com/Ault-Blockchain/ault/v2/x/license/types"
 	minertypes "github.com/Ault-Blockchain/ault/v2/x/miner/types"
 )
@@ -47,17 +49,19 @@ const (
 )
 
 // NewChainClient creates a new chain client with connection management.
-// It reads the operator key from the MINER_OPERATOR_KEY environment variable.
+// It signs with MINER_OPERATOR_KEY and mines for MINER_OPERATOR_ADDRESS when set.
 func NewChainClient() (*ChainClient, error) {
 	cfg := config.Get()
 	if cfg.OperatorKey == "" {
 		return nil, fmt.Errorf("MINER_OPERATOR_KEY environment variable is required")
 	}
-	return NewChainClientWithKey(cfg.OperatorKey)
+	return NewChainClientWithKey(cfg.OperatorKey, cfg.OperatorAddress)
 }
 
-// NewChainClientWithKey creates a chain client using an explicit operator key (for auto mode)
-func NewChainClientWithKey(operatorKeyHex string) (*ChainClient, error) {
+// NewChainClientWithKey creates a chain client that signs with signingKeyHex.
+// If operatorAddr names another account, the key is used as that operator's
+// mining agent; if it is empty, the key's own address is the operator.
+func NewChainClientWithKey(signingKeyHex, operatorAddr string) (*ChainClient, error) {
 	cfg := config.Get()
 	grpcEndpoints, err := parseGRPCEndpoints(cfg.GRPCEndpoint, cfg.GRPCRequireTLS)
 	if err != nil {
@@ -68,25 +72,26 @@ func NewChainClientWithKey(operatorKeyHex string) (*ChainClient, error) {
 		return nil, err
 	}
 
-	if operatorKeyHex == "" {
-		return nil, fmt.Errorf("operator key is required")
+	if signingKeyHex == "" {
+		return nil, fmt.Errorf("signing key (%s) is required", config.EnvOperatorKey)
 	}
 
-	privKeyBytes, err := hex.DecodeString(operatorKeyHex)
+	privKeyBytes, err := hex.DecodeString(signingKeyHex)
 	if err != nil {
-		return nil, fmt.Errorf("invalid operator key hex: %w", err)
+		return nil, fmt.Errorf("invalid signing key (%s) hex: %w", config.EnvOperatorKey, err)
 	}
 
 	privKey := &ethsecp256k1.PrivKey{Key: privKeyBytes}
-	pubKey := privKey.PubKey()
-	address := sdk.AccAddress(pubKey.Address())
-
-	log.Printf("Operator address: %s", address.String())
+	address, agentAddress, err := resolveSigner(sdk.AccAddress(privKey.PubKey().Address()), operatorAddr)
+	if err != nil {
+		return nil, err
+	}
 
 	// Create interface registry and codec for protobuf handling
 	interfaceRegistry := codectypes.NewInterfaceRegistry()
 	minertypes.RegisterInterfaces(interfaceRegistry)
 	licensetypes.RegisterInterfaces(interfaceRegistry)
+	agenttypes.RegisterInterfaces(interfaceRegistry)
 	authtypes.RegisterInterfaces(interfaceRegistry)
 	cryptocodec.RegisterInterfaces(interfaceRegistry)
 	protoCodec := codec.NewProtoCodec(interfaceRegistry)
@@ -105,6 +110,7 @@ func NewChainClientWithKey(operatorKeyHex string) (*ChainClient, error) {
 		licenseClient:     licensetypes.NewQueryClient(conn),
 		authClient:        authtypes.NewQueryClient(conn),
 		accountxClient:    accountxtypes.NewQueryClient(conn),
+		agentClient:       agenttypes.NewQueryClient(conn),
 		txClient:          txtypes.NewServiceClient(conn),
 		grpcEndpoints:     grpcEndpoints,
 		rpcEndpoints:      rpcEndpoints,
@@ -114,9 +120,15 @@ func NewChainClientWithKey(operatorKeyHex string) (*ChainClient, error) {
 		queryTimeout:      cfg.QueryTimeout,
 		privKey:           privKey,
 		address:           address,
+		agentAddress:      agentAddress,
 		interfaceRegistry: interfaceRegistry,
 		protoCodec:        protoCodec,
 		txConfig:          txCfg,
+	}
+
+	log.Printf("Operator address: %s", address.String())
+	if client.UsesMiningAgent() {
+		log.Printf("Mining agent address: %s (pubkey %s) signs work submissions for the operator", agentAddress.String(), client.signingPubKeyHex())
 	}
 
 	// Discover chain ID from node status
@@ -135,9 +147,51 @@ func (c *ChainClient) miningQueryTimeout() time.Duration {
 	return config.DefaultChainQueryTimeout
 }
 
-// GetOwnerAddress returns the operator's address
+// resolveSigner returns the operator address and, in mining agent mode, the
+// signing key's address. An empty operatorAddr or the key's own address keeps
+// the legacy mode in which the key is the operator's.
+func resolveSigner(keyAddress sdk.AccAddress, operatorAddr string) (operator, agent sdk.AccAddress, err error) {
+	if operatorAddr == "" {
+		return keyAddress, nil, nil
+	}
+	operator, err = sdk.AccAddressFromBech32(operatorAddr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid %s: %w", config.EnvOperatorAddress, err)
+	}
+	if operator.Equals(keyAddress) {
+		return operator, nil, nil
+	}
+	return operator, keyAddress, nil
+}
+
+// GetOwnerAddress returns the operator (miner) address used in messages and queries.
 func (c *ChainClient) GetOwnerAddress() (sdk.AccAddress, error) {
 	return c.address, nil
+}
+
+// UsesMiningAgent reports whether a mining agent key signs for the operator.
+func (c *ChainClient) UsesMiningAgent() bool {
+	return c.agentAddress != nil
+}
+
+// signingPubKeyHex returns the compressed secp256k1 public key of the signing key.
+func (c *ChainClient) signingPubKeyHex() string {
+	return hex.EncodeToString(c.privKey.PubKey().Bytes())
+}
+
+// miningAgentApproveCommand returns the aultd command the operator runs to
+// approve the signing key as its mining agent.
+func (c *ChainClient) miningAgentApproveCommand() string {
+	return fmt.Sprintf("aultd tx agent approve %s --mining --from <operator-key> --chain-id %s", c.signingPubKeyHex(), c.chainID)
+}
+
+// VRFKeyRegistrationHint tells the user how to register vrfPubkey for the operator.
+// In mining agent mode the operator's own key must sign the registration.
+func (c *ChainClient) VRFKeyRegistrationHint(vrfPubkey []byte) string {
+	if !c.UsesMiningAgent() {
+		return "Run: ./aultmined set-key"
+	}
+	return fmt.Sprintf("Register it with the operator key, not on the mining host: aultd tx miner set-owner-vrf-key %x --auto-pop --query-nonce --from <operator-key> --chain-id %s", vrfPubkey, c.chainID)
 }
 
 // Close closes the gRPC connection
@@ -189,7 +243,7 @@ func (c *ChainClient) signTx(builder authtx.ExtensionOptionsTxBuilder, sequence 
 		AccountNumber: c.accNum,
 		Sequence:      sequence,
 		PubKey:        pubKey,
-		Address:       c.address.String(),
+		Address:       sdk.AccAddress(pubKey.Address()).String(),
 	}
 	log.Printf("Signing with chainID=%s accNum=%d seq=%d", c.chainID, c.accNum, sequence)
 
@@ -246,8 +300,11 @@ func (c *ChainClient) waitForTxConfirmation(ctx context.Context, txHash string, 
 			}
 		}
 	}
-	if account, err := c.getAccount(ctx, c.address); err == nil && account.GetSequence() > sequence {
-		return fmt.Errorf("sequence mismatch (expected %d, got %d): transaction %s was not confirmed", account.GetSequence(), sequence, txHash)
+	// Agent txs are unordered and leave the operator's sequence unchanged.
+	if !c.UsesMiningAgent() {
+		if account, err := c.getAccount(ctx, c.address); err == nil && account.GetSequence() > sequence {
+			return fmt.Errorf("sequence mismatch (expected %d, got %d): transaction %s was not confirmed", account.GetSequence(), sequence, txHash)
+		}
 	}
 	return fmt.Errorf("transaction not confirmed after %d seconds", maxAttempts*int(pollInterval.Seconds()))
 }
@@ -465,6 +522,7 @@ func (c *ChainClient) switchToNextGRPCEndpoint() bool {
 		c.licenseClient = licensetypes.NewQueryClient(conn)
 		c.authClient = authtypes.NewQueryClient(conn)
 		c.accountxClient = accountxtypes.NewQueryClient(conn)
+		c.agentClient = agenttypes.NewQueryClient(conn)
 		c.txClient = txtypes.NewServiceClient(conn)
 		c.grpcEndpoints = append(c.grpcEndpoints[offset:], c.grpcEndpoints[:offset]...)
 		log.Printf("switching gRPC endpoint from %s to %s", oldEndpoint, next.endpoint)
@@ -515,6 +573,43 @@ func isChainDuplicateSubmission(raw string) bool {
 func isOutOfGas(raw string) bool {
 	s := strings.ToLower(raw)
 	return strings.Contains(s, "out of gas") || strings.Contains(s, "insufficient gas")
+}
+
+// isTxInMempoolCache matches the SDK response for a tx already in the node's
+// mempool cache, which has no raw log.
+func isTxInMempoolCache(resp *sdk.TxResponse) bool {
+	return resp.Code == sdkerrors.ErrTxInMempoolCache.ABCICode() && resp.Codespace == sdkerrors.ErrTxInMempoolCache.Codespace()
+}
+
+// isAgentTxExpired matches the CheckTx rejection of an unordered tx whose
+// timeout_timestamp is before the latest block time (x/auth or x/agent ante).
+func isAgentTxExpired(raw string) bool {
+	return strings.Contains(raw, "timeout timestamp:") || strings.Contains(raw, "timeout_timestamp that has already passed")
+}
+
+// isPermanentAgentRejection matches x/agent ante rejections that resending
+// cannot fix: the key is not the operator's mining agent, the operator account
+// is not opened, or the host clock is too far from the block time.
+func isPermanentAgentRejection(raw string) bool {
+	for _, s := range []string{
+		"agent not found",
+		"not allowed for agent tx",
+		"cannot sign msg type",
+		"master account is not opened",
+		"unordered tx ttl exceeds",
+	} {
+		if strings.Contains(raw, s) {
+			return true
+		}
+	}
+	return isAgentTxExpired(raw)
+}
+
+// isUnorderedNonceReplay matches x/agent's ErrAgentNonceUsed. Agent tx timeouts
+// are unique per operator to the nanosecond, so the nonce belongs to an
+// identical copy of the tx that the chain already accepted.
+func isUnorderedNonceReplay(raw string) bool {
+	return strings.Contains(raw, "unordered nonce already used")
 }
 
 // parseGRPCEndpoints parses the comma-separated CHAIN_GRPC list. With requireTLS,

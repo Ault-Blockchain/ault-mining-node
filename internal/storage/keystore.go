@@ -94,6 +94,21 @@ func SaveKeys(dataDir string, keys *StoredKeys) error {
 	return nil
 }
 
+// WriteKeyFile writes a hex private key to a new file readable only by its owner.
+// It never overwrites an existing file.
+func WriteKeyFile(path, keyHex string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return fmt.Errorf("failed to create key file: %w", err)
+	}
+	if _, err := f.WriteString(keyHex); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return fmt.Errorf("failed to write key file: %w", err)
+	}
+	return f.Close()
+}
+
 // GenerateOperatorKey generates a new secp256k1 private key for the operator wallet
 // Returns the hex-encoded private key and the derived address
 func GenerateOperatorKey() (privKeyHex string, address sdk.AccAddress, err error) {
@@ -126,16 +141,4 @@ func GenerateVRFKey() (privKeyHex, pubKeyHex string, err error) {
 	pubKeyHex = hex.EncodeToString(pubKey.Bytes())
 
 	return privKeyHex, pubKeyHex, nil
-}
-
-// DeriveAddressFromKey derives the SDK address from an operator private key hex
-func DeriveAddressFromKey(privKeyHex string) (sdk.AccAddress, error) {
-	privKeyBytes, err := hex.DecodeString(privKeyHex)
-	if err != nil {
-		return nil, fmt.Errorf("invalid operator key hex: %w", err)
-	}
-
-	privKey := &ethsecp256k1.PrivKey{Key: privKeyBytes}
-	pubKey := privKey.PubKey()
-	return sdk.AccAddress(pubKey.Address()), nil
 }
