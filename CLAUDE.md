@@ -33,7 +33,7 @@ make docker-build             # Build Docker image
 ## Architecture
 
 ```
-cmd/main.go              # CLI entry point (cobra commands: vrfkeygen, set-key, mine)
+cmd/main.go              # CLI entry point (cobra commands: keygen, vrfkeygen, set-key, mine)
 pkg/
   client/                # Chain interaction layer
     chain.go             # ChainClient - gRPC/RPC connection, signing, broadcasting
@@ -55,6 +55,8 @@ internal/
 
 **Chain Client**: Uses cosmos-sdk tx signing with EIP-712 for EVM compatibility. All chain queries go through gRPC, broadcasts via Tendermint RPC.
 
+**Mining Agent**: With `MINER_OPERATOR_ADDRESS` set to another account, `MINER_OPERATOR_KEY` is the operator's x/agent mining agent key. Work submissions are unordered agent txs (`ExtensionOptionsAgentTx`, sequence 0, operator's account number, 1 minute timeout); messages, queries and the VRF key use the operator address. `SetOwnerVRFKey` needs the operator key and is refused in agent mode. Without it, the key is the operator's and txs are ordered.
+
 **VRF**: Uses github.com/ProtonMail/go-ecvrf for Ed25519 VRF. VRF input = epoch_seed || license_id. Win if VRF output < threshold.
 
 **Batch Submission**: All winning submissions for an epoch are collected and broadcast as a single MsgSubmitWorkBatch transaction to save gas.
@@ -63,11 +65,12 @@ internal/
 
 Required:
 
-- `MINER_OPERATOR_KEY` - secp256k1 private key (hex) for signing transactions
+- `MINER_OPERATOR_KEY` - secp256k1 private key (hex) for signing transactions (the mining agent key in agent mode)
 - `MINER_VRF_KEY` - Ed25519 VRF private key (hex) for mining
 
 Optional:
 
+- `MINER_OPERATOR_ADDRESS` - operator address; enables mining agent mode when it differs from the key's address
 - `CHAIN_GRPC` - default: localhost:9090
 - `CHAIN_GRPC_TLS` - default: false (true = TLS for every gRPC endpoint, plaintext schemes rejected, no fallback)
 - `CHAIN_RPC` - default: tcp://localhost:26657

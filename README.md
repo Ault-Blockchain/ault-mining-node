@@ -21,27 +21,40 @@ cd miner
 make build
 ```
 
-Choose one mining mode. The default mines only licenses delegated to the configured wallet; see [Operator Mode](#operator-mode-mining-pool). For self-mining, configure the license owner's key and run with `--self-mining` to mine only its active owned licenses that are not delegated away. The modes do not combine owned and delegated licenses. Delegation changes take effect at an epoch boundary.
+Choose one mining mode. The default mines only licenses delegated to the operator; see [Operator Mode](#operator-mode-mining-pool). For self-mining, the license owner is the operator: run with `--self-mining` to mine only its active owned licenses that are not delegated away. The modes do not combine owned and delegated licenses. Delegation changes take effect at an epoch boundary.
 
-### 2. Generate VRF Key
+The miner signs with a [mining agent](#mining-agent) key, so the operator key stays off the mining host.
+
+### 2. Generate Keys
 
 ```bash
 ./aultmined vrfkeygen
+./aultmined keygen --output mining-agent.key   # mining agent key; prints its public key
 ```
 
-### 3. Configure
+### 3. Approve the Mining Agent
+
+On a machine that holds the operator key, not the mining host:
 
 ```bash
-export MINER_OPERATOR_KEY="<your-account-private-key-hex>"
+aultd tx agent approve <agent-public-key-hex> --mining --from <operator-key> \
+  --chain-id "$CHAIN_ID" --node "$CHAIN_RPC"
+```
+
+### 4. Configure
+
+```bash
+export MINER_OPERATOR_KEY="$(cat mining-agent.key)"   # mining agent key
+export MINER_OPERATOR_ADDRESS="<operator-address>"
 export MINER_VRF_KEY="<generated-vrf-private-key-hex>"
 export CHAIN_GRPC="localhost:9090"
 export CHAIN_RPC="tcp://localhost:26657"
 export CHAIN_ID="<your-chain-id>"
 ```
 
-### 4. Open the Mining Account
+### 5. Open the Mining Account
 
-Before registering a VRF key or mining, the configured wallet (license owner or operator) must be opened for fee-free transactions. Check `aultd q accountx is-opened <miner-address>` first. If it is not opened, use `aultd` with a funded wallet to open it; the payer can be a different wallet. Funding the mining wallet alone does not open it:
+Before registering a VRF key or mining, the operator (or the license owner when self-mining) must be opened for fee-free transactions. Check `aultd q accountx is-opened <miner-address>` first. If it is not opened, use `aultd` with a funded wallet to open it; the payer can be a different wallet. Funding the mining wallet alone does not open it:
 
 ```bash
 aultd q accountx params --node "$CHAIN_RPC"
@@ -53,23 +66,39 @@ aultd q accountx is-opened <miner-address> --node "$CHAIN_RPC"
 
 Choose `fee-denom` from `allowed_fees` in the queried parameters and fund the payer for both the opening fee and transaction gas. Wait for confirmation before continuing. The miner checks the open flag and prints instructions; it does not spend funds to open accounts automatically.
 
-### 5. Register VRF Key
+### 6. Register VRF Key
+
+Only the operator key can register a VRF key. On the operator's machine:
 
 ```bash
-./aultmined set-key
+aultd tx miner set-owner-vrf-key <vrf-public-key-hex> --auto-pop --query-nonce \
+  --from <operator-key> --chain-id "$CHAIN_ID" --node "$CHAIN_RPC"
 ```
 
-### 6. Start Mining
+`aultmined set-key` does the same when run with `MINER_OPERATOR_KEY` set to the operator key and `MINER_OPERATOR_ADDRESS` unset.
+
+### 7. Start Mining
 
 ```bash
 ./aultmined mine --yes
 ```
 
-For self-mining with the license owner's key:
+For self-mining, with `MINER_OPERATOR_ADDRESS` set to the license owner:
 
 ```bash
 ./aultmined mine --self-mining --yes
 ```
+
+## Mining Agent
+
+A mining agent is a key the operator approves in `x/agent` to submit mining work on its behalf. It can sign only `MsgSubmitWork` and `MsgBatchSubmitWork` for the operator. It cannot change commission, operator settings, delegations or VRF keys, and it needs no funds or opened account. Work, licenses and rewards stay with the operator address.
+
+- Set `MINER_OPERATOR_KEY` to the agent key and `MINER_OPERATOR_ADDRESS` to the operator. The miner then checks at startup that the key is the operator's approved agent and exits with the `aultd tx agent approve` command if not.
+- Approve with `--mining`. A general agent passes the startup check but the chain rejects its work submissions.
+- Never use a main or funded wallet as the operator or the agent on a mining host. Do not reuse a key that is or was an operator or holds a VRF key; the chain rejects it as an agent.
+- Each operator has one mining agent with no expiry. To rotate, generate a new key and approve it. The old agent stops working immediately; restart the miner with the new key.
+- Agent transactions are unordered and expire after one minute, so keep the host clock in sync. Several miners may share one agent key; a duplicate submission fails on-chain and is reported as `duplicate`.
+- Without `MINER_OPERATOR_ADDRESS`, or with the key's own address, the miner signs as the operator, as in earlier versions, and logs a warning every epoch.
 
 ## Deploy to Fly.io
 
@@ -80,9 +109,9 @@ See **[Fly.io Deployment Guide](docs/FLY_DEPLOYMENT.md)**.
 
 | Command                | Description                              |
 | ---------------------- | ---------------------------------------- |
-| `aultmined keygen`     | Generate new secp256k1 operator wallet   |
+| `aultmined keygen`     | Generate a secp256k1 mining agent key into a 0600 file (`--output`, default `mining-agent.key`) |
 | `aultmined vrfkeygen`  | Generate new Ed25519 VRF keypair         |
-| `aultmined set-key`    | Register VRF public key on-chain         |
+| `aultmined set-key`    | Register VRF public key on-chain (operator key only) |
 | `aultmined mine`       | Start mining only delegated licenses |
 | `aultmined mine --self-mining` | Start mining only owned licenses not delegated away |
 | `aultmined mine --yes` | Start mining without confirmation prompt |
@@ -93,7 +122,8 @@ See **[Fly.io Deployment Guide](docs/FLY_DEPLOYMENT.md)**.
 
 | Variable             | Required | Default                 | Testnet                                     | Description                            |
 | -------------------- | -------- | ----------------------- | ------------------------------------------- | -------------------------------------- |
-| `MINER_OPERATOR_KEY` | No\*     | -                       | -                                           | Account private key (hex, secp256k1)   |
+| `MINER_OPERATOR_KEY` | No\*     | -                       | -                                           | Signing private key (hex, secp256k1): the mining agent key, or the operator key without `MINER_OPERATOR_ADDRESS` |
+| `MINER_OPERATOR_ADDRESS` | No   | -                       | -                                           | Operator (or self-mining owner) address; enables mining agent mode |
 | `MINER_VRF_KEY`      | No\*     | -                       | -                                           | VRF private key (hex, Ed25519)         |
 | `CHAIN_GRPC`         | No       | `localhost:9090`        | `test-grpc.cloud.aultblockchain.xyz:9090`   | gRPC endpoint(s), comma-separated for fallback |
 | `CHAIN_GRPC_TLS`     | No       | `false`                 | `true`                                      | Require TLS for all gRPC endpoints     |
@@ -104,7 +134,7 @@ See **[Fly.io Deployment Guide](docs/FLY_DEPLOYMENT.md)**.
 | `MINER_BATCH_SIZE`   | No       | `500`                  | -                                           | Max submissions per batch (capped at 500) |
 | `MINER_DATA_DIR`     | No       | `data`                  | `/data`                                     | Directory for auto-generated keys      |
 
-\*If both `MINER_OPERATOR_KEY` and `MINER_VRF_KEY` are unset, auto mode is enabled and keys are auto-generated.
+\*If both `MINER_OPERATOR_KEY` and `MINER_VRF_KEY` are unset, auto mode is enabled and keys are auto-generated. With `MINER_OPERATOR_ADDRESS`, the generated signing key is the mining agent key.
 
 Block-stream bootstrap reads license pages at a fixed block height. The timeout applies to each page, so the full snapshot can take longer.
 
@@ -135,7 +165,8 @@ aultd tx miner register-operator 10 --from <your-key>
 # License holders delegate to you
 aultd tx miner delegate-mining <operator-addr> <license-ids...> --from <license-owner>
 
-# Start mining - automatically detects delegated licenses
+# Approve the mining host's agent key, then start mining - automatically detects delegated licenses
+aultd tx agent approve <agent-public-key-hex> --mining --from <your-key>
 aultmined mine --yes
 ```
 

@@ -17,16 +17,22 @@ If Windows Defender SmartScreen blocks it: click **More info** > **Run anyway**,
 
 ### 2. Choose Your Setup
 
-**Self-mining:** Use the license owner's private key, keep the licenses undelegated, and select `--self-mining` when starting the miner. Continue to step 3.
+**Self-mining:** The license owner is the operator. Keep the licenses undelegated and select `--self-mining` when starting the miner.
 
-**Operator mining:** Use a separate wallet to mine delegated licenses:
+**Operator mining:** Use a separate operator wallet (not your main wallet) and delegate your licenses to it from your main wallet.
 
-1. Generate a fresh operator wallet:
+In both cases this PC holds only a [mining agent](../README.md#mining-agent) key, which can submit mining work for the operator and nothing else. Never put a main or funded wallet key on the mining PC.
+
+1. Generate the agent key. The private key is written to `mining-agent.key`, which inherits the folder's permissions, so use a folder only your account can read. Only the public key is printed:
    ```powershell
-   .\aultmined-windows-amd64.exe keygen
+   .\aultmined-windows-amd64.exe keygen --output mining-agent.key
    ```
-2. Save the private key and address
-3. Delegate your licenses to this new address from your main wallet (required before `set-key` will work)
+2. Approve it with the operator key from another machine:
+   ```powershell
+   aultd tx agent approve <agent-public-key-hex> --mining --from <operator-key> --chain-id ault_10904-1 --node https://test-rpc.cloud.aultblockchain.xyz
+   ```
+
+To rotate, generate and approve a new agent key; the old one stops working immediately.
 
 ### 3. Generate VRF Key
 
@@ -41,8 +47,8 @@ Save the private key.
 Set environment variables in PowerShell:
 
 ```powershell
-# Use the license owner key for self-mining or the separate operator wallet key
-$env:MINER_OPERATOR_KEY = "<private-key-hex>"
+$env:MINER_OPERATOR_KEY = Get-Content mining-agent.key
+$env:MINER_OPERATOR_ADDRESS = "<operator-address>"   # license owner for self-mining
 $env:MINER_VRF_KEY = "<vrf-private-key-hex>"
 $env:CHAIN_GRPC = "test-grpc.cloud.aultblockchain.xyz:9090"
 $env:CHAIN_RPC = "https://test-rpc.cloud.aultblockchain.xyz"
@@ -51,7 +57,7 @@ $env:CHAIN_ID = "ault_10904-1"
 
 ### 5. Open the Mining Account
 
-Before `set-key`, check that the configured license owner or operator account is opened. If it is not opened, use a funded wallet and `aultd` to open it. Query the opening fee and permitted denom on the selected network:
+Before registering the VRF key, check that the operator (or the license owner when self-mining) is opened. If it is not opened, use a funded wallet and `aultd` to open it. Query the opening fee and permitted denom on the selected network:
 
 ```powershell
 aultd q accountx params --node $env:CHAIN_RPC
@@ -63,8 +69,10 @@ The payer needs the configured opening fee plus transaction gas. Wait for confir
 
 ### 6. Register VRF Key
 
+Only the operator key can register the VRF key. On the operator's machine:
+
 ```powershell
-.\aultmined-windows-amd64.exe set-key
+aultd tx miner set-owner-vrf-key <vrf-public-key-hex> --auto-pop --query-nonce --from <operator-key> --chain-id $env:CHAIN_ID --node $env:CHAIN_RPC
 ```
 
 ### 7. Start Mining
@@ -73,7 +81,7 @@ The payer needs the configured opening fee plus transaction gas. Wait for confir
 .\aultmined-windows-amd64.exe mine --yes
 ```
 
-For self-mining with the license owner's key:
+For self-mining:
 
 ```powershell
 .\aultmined-windows-amd64.exe mine --self-mining --yes
